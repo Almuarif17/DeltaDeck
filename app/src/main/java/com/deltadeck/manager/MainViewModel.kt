@@ -23,12 +23,22 @@ data class UiState(
     val error: String? = null,
     /** Shown on the logged-in screen only. */
     val account: AccountState = AccountState.Loading,
+    /** The repository whose detail screen is open, or null while the list is shown. */
+    val openRepo: GitHubRepo? = null,
+    val detail: DetailState = DetailState.Loading,
 )
 
 sealed interface AccountState {
     data object Loading : AccountState
     data class Failed(val message: String) : AccountState
     data class Loaded(val user: GitHubUser, val repos: List<GitHubRepo>) : AccountState
+}
+
+sealed interface DetailState {
+    data object Loading : DetailState
+    data class Failed(val message: String) : DetailState
+    /** [release] is null when nothing has been released yet. */
+    data class Loaded(val release: GitHubRelease?, val runs: List<GitHubRun>) : DetailState
 }
 
 /** Lives longer than the activity, so rotating the phone doesn't interrupt a login. */
@@ -38,6 +48,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val api = GitHubApi()
     private var loginJob: Job? = null
     private var accountJob: Job? = null
+    private var detailJob: Job? = null
 
     var ui by mutableStateOf(UiState())
         private set
@@ -113,31 +124,43 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         ui = UiState(Screen.SETUP, ui.clientId)
     }
 
-    /** Loads the user and repositories. The token stays inside this coroutine, never in [ui]. */
+    /** Loads the user and repositories. */
     fun refreshAccount() {
         accountJob?.cancel()
         ui = ui.copy(account = AccountState.Loading)
         accountJob = viewModelScope.launch {
-            val account = try {
-                val token = settings.token()
-                if (token == null) {
-                    AccountState.Failed("This phone can't read the saved login. Log out and log in again.")
-                } else {
-                    AccountState.Loaded(api.user(token), api.repos(token))
-                }
-            } catch (e: GitHubApiException) {
-                AccountState.Failed(
-                    if (e.statusCode == 401) {
-                        "GitHub rejected the saved login. Log out and log in again."
-                    } else {
-                        "GitHub answered with error ${e.statusCode}. Press Refresh to try again."
-                    },
-                )
-            } catch (_: IOException) {
-                AccountState.Failed("Couldn't get an answer from GitHub. Press Refresh to try again.")
+            val account = withToken<AccountState>(AccountState::Failed) { token ->
+                AccountState.Loaded(api.user(token), api.repos(token))
             }
             ui = ui.copy(account = account)
         }
+    }
+
+    fun openRepo(repo: GitHubRepo) {
+        ui = ui.copy(openRepo = repo)
+        refreshDetail()
+    }
+
+    /** Loads the latest release and recent runs of the open repository. */
+    fun refreshDetail() {
+        val repo = ui.openRepo ?: return
+        detailJob?.cancel()
+        ui = ui.copy(detail = DetailState.Loading)
+        detailJob = viewModelScope.launch {
+            val detail = withToken<DetailState>(DetailState::Failed) { token ->
+                DetailState.Loaded(
+                    release = api.latestRelease(token, repo.fullName),
+                    runs = api.recentRuns(token, repo.fullName),
+                )
+            }
+            ui = ui.copy(detail = detail)
+        }
+    }
+
+    /** Back to the list, which is still loaded. */
+    fun closeRepo() {
+        detailJob?.cancel()
+        ui = ui.copy(openRepo = null)
     }
 
     /** Stops polling and loading, and deletes the saved token. */
@@ -157,6 +180,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun showError(message: String) {
         ui = ui.copy(error = message)
     }
+
+    /**
+     * Runs [load] with the decrypted token, turning any failure into a message for the user.
+     * The token is only passed to [load]; it must never end up in [ui].
+     */
+    private suspend fun <T> withToken(failed: (String) -> T, load: suspend (token: String) -> T): T =
+        try {
+            val token = settings.token()
+            if (token == null) {
+                failed("This phone can't read the saved login. Log out and log in again.")
+            } else {
+                load(token)
+            }
+        } catch (e: GitHubApiException) {
+            failed(
+                if (e.statusCode == 401) {
+                    "GitHub rejected the saved login. Log out and log in again."
+                } else {
+                    "GitHub answered with error ${e.statusCode}. Press Refresh to try again."
+                },
+            )
+        } catch (_: IOException) {
+            failed("Couldn't get an answer from GitHub. Press Refresh to try again.")
+        }
 
     private fun loginFailed(message: String?) {
         ui = UiState(Screen.LOGIN, ui.clientId, error = message)

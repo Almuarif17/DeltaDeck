@@ -5,9 +5,11 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -63,11 +65,22 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun App(viewModel: MainViewModel, openPage: (String) -> Unit) {
     val ui = viewModel.ui
+    // Kept outside the branch below, so Back returns to the same place in the list.
+    val scrollState = rememberScrollState()
+    if (ui.openRepo != null) {
+        DetailScreen(
+            repo = ui.openRepo,
+            detail = ui.detail,
+            onBack = viewModel::closeRepo,
+            onRefresh = viewModel::refreshDetail,
+        )
+        return
+    }
     Scaffold { innerPadding ->
         Column(
             modifier = Modifier
                 .padding(innerPadding)
-                .verticalScroll(rememberScrollState())
+                .verticalScroll(scrollState)
                 .padding(24.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
@@ -84,6 +97,7 @@ private fun App(viewModel: MainViewModel, openPage: (String) -> Unit) {
                 )
                 Screen.LOGGED_IN -> LoggedInScreen(
                     account = ui.account,
+                    onOpenRepo = viewModel::openRepo,
                     onRefresh = viewModel::refreshAccount,
                     onLogout = viewModel::logout,
                 )
@@ -136,7 +150,12 @@ private fun LoginScreen(
 }
 
 @Composable
-private fun LoggedInScreen(account: AccountState, onRefresh: () -> Unit, onLogout: () -> Unit) {
+private fun LoggedInScreen(
+    account: AccountState,
+    onOpenRepo: (GitHubRepo) -> Unit,
+    onRefresh: () -> Unit,
+    onLogout: () -> Unit,
+) {
     // Something is shown here in every state, so the buttons don't jump during a refresh.
     when (account) {
         AccountState.Loading -> Text(text = "Loading...", style = MaterialTheme.typography.titleLarge)
@@ -152,16 +171,87 @@ private fun LoggedInScreen(account: AccountState, onRefresh: () -> Unit, onLogou
     }
     if (account is AccountState.Loaded) {
         if (account.repos.isEmpty()) Text(text = "No repositories yet")
-        account.repos.forEach { RepoRow(it) }
+        account.repos.forEach { repo -> RepoRow(repo, onClick = { onOpenRepo(repo) }) }
     }
 }
 
 @Composable
-private fun RepoRow(repo: GitHubRepo) {
+private fun RepoRow(repo: GitHubRepo, onClick: () -> Unit) {
     val visibility = if (repo.isPrivate) "Private" else "Public"
     val updated = repo.updatedAt?.let { ", updated ${it.take(10)}" }.orEmpty()
-    Column {
+    Column(modifier = Modifier.fillMaxWidth().clickable(onClick = onClick)) {
         Text(text = repo.name, style = MaterialTheme.typography.titleMedium)
         Text(text = visibility + updated, style = MaterialTheme.typography.bodyMedium)
+    }
+}
+
+@Composable
+private fun DetailScreen(
+    repo: GitHubRepo,
+    detail: DetailState,
+    onBack: () -> Unit,
+    onRefresh: () -> Unit,
+) {
+    // The phone's own back gesture also returns to the list instead of closing the app.
+    BackHandler(onBack = onBack)
+    Scaffold { innerPadding ->
+        Column(modifier = Modifier.padding(innerPadding).padding(horizontal = 24.dp)) {
+            // Above the scrolling part, so Back stays visible however long the content is.
+            Row(
+                modifier = Modifier.padding(vertical = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                OutlinedButton(onClick = onBack) { Text(text = "Back") }
+                Button(onClick = onRefresh) { Text(text = "Refresh") }
+            }
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text(text = repo.fullName, style = MaterialTheme.typography.titleLarge)
+                when (detail) {
+                    DetailState.Loading -> Text(text = "Loading...")
+                    is DetailState.Failed -> Text(text = detail.message, color = MaterialTheme.colorScheme.error)
+                    is DetailState.Loaded -> {
+                        Text(text = "Latest release", style = MaterialTheme.typography.titleMedium)
+                        if (detail.release == null) Text(text = "No releases yet") else ReleaseInfo(detail.release)
+                        Text(text = "Recent runs", style = MaterialTheme.typography.titleMedium)
+                        if (detail.runs.isEmpty()) Text(text = "No workflow runs yet")
+                        detail.runs.forEach { RunRow(it) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ReleaseInfo(release: GitHubRelease) {
+    val title = if (release.name == release.tag) release.tag else "${release.name} (${release.tag})"
+    Column {
+        Text(text = title)
+        release.publishedAt?.let {
+            Text(text = "Published ${it.take(10)}", style = MaterialTheme.typography.bodyMedium)
+        }
+        if (release.assetNames.isEmpty()) {
+            Text(text = "No files attached", style = MaterialTheme.typography.bodyMedium)
+        }
+        release.assetNames.forEach { Text(text = it, style = MaterialTheme.typography.bodyMedium) }
+    }
+}
+
+@Composable
+private fun RunRow(run: GitHubRun) {
+    // "completed / success" once finished, just "in progress" or "queued" before that.
+    val state = listOfNotNull(run.status, run.conclusion).joinToString(" / ").replace('_', ' ')
+    Column {
+        Text(text = "${run.name} - $state")
+        Text(
+            text = "${run.event}, ${run.createdAt.take(10)}",
+            style = MaterialTheme.typography.bodyMedium,
+        )
     }
 }
