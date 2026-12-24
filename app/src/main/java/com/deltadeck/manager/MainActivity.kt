@@ -231,6 +231,12 @@ private fun DetailScreen(
                         detail.runs.forEach { RunRow(it) }
                         Text(text = "Signing secrets", style = MaterialTheme.typography.titleMedium)
                         SigningSecrets(detail.secretNames)
+                        Text(text = "Workflows", style = MaterialTheme.typography.titleMedium)
+                        when {
+                            detail.workflows == null -> Text(text = "Workflows unavailable")
+                            detail.workflows.isEmpty() -> Text(text = "No workflows found")
+                            else -> detail.workflows.forEach { WorkflowRow(it) }
+                        }
                     }
                 }
             }
@@ -277,5 +283,16 @@ private fun SigningSecrets(secretNames: Set<String>?) {
             val status = if (name in secretNames) "Present" else "Missing"
             Text(text = "$name - $status")
         }
+    }
+}
+
+@Composable
+private fun WorkflowRow(workflow: GitHubWorkflow) {
+    Column {
+        Text(text = workflow.name)
+        Text(
+            text = "${workflow.path} - ${workflow.state}",
+            style = MaterialTheme.typography.bodyMedium,
+        )
     }
 }

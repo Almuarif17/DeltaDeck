@@ -44,6 +44,14 @@ data class GitHubRun(
     val createdAt: String,
 )
 
+data class GitHubWorkflow(
+    val name: String,
+    /** For example .github/workflows/release.yml. */
+    val path: String,
+    /** For example active or disabled_manually. */
+    val state: String,
+)
+
 /** GitHub answered with an error status. Carries only the status code, never the response. */
 class GitHubApiException(val statusCode: Int) : Exception("GitHub answered HTTP $statusCode")
 
@@ -118,6 +126,27 @@ class GitHubApi(private val http: OkHttpClient = OkHttpClient()) {
             get("/repos/$fullName/actions/secrets?per_page=100", token) { body ->
                 val array = JSONObject(body).getJSONArray("secrets")
                 List(array.length()) { array.getJSONObject(it).getString("name") }.toSet()
+            }
+        } catch (e: GitHubApiException) {
+            if (e.statusCode == 403 || e.statusCode == 404) null else throw e
+        }
+
+    /**
+     * The repository's workflows in GitHub's order, at most 100.
+     * Null when this login isn't allowed to see them.
+     */
+    suspend fun workflows(token: String, fullName: String): List<GitHubWorkflow>? =
+        try {
+            get("/repos/$fullName/actions/workflows?per_page=100", token) { body ->
+                val array = JSONObject(body).getJSONArray("workflows")
+                List(array.length()) { index ->
+                    val json = array.getJSONObject(index)
+                    GitHubWorkflow(
+                        name = json.getString("name"),
+                        path = json.getString("path"),
+                        state = json.getString("state"),
+                    )
+                }
             }
         } catch (e: GitHubApiException) {
             if (e.statusCode == 403 || e.statusCode == 404) null else throw e
