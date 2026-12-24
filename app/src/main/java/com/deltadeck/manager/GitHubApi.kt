@@ -1,15 +1,23 @@
 package com.deltadeck.manager
 
+import android.util.Base64
 import java.io.IOException
 import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.MediaType
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.Response
+import okio.BufferedSink
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
@@ -45,18 +53,22 @@ data class GitHubRun(
 )
 
 data class GitHubWorkflow(
+    val id: Long,
     val name: String,
     /** For example .github/workflows/release.yml. */
     val path: String,
     /** For example active or disabled_manually. */
     val state: String,
+    /** Whether the workflow file allows starting it by hand. */
+    val canTrigger: Boolean,
 )
 
 /** GitHub answered with an error status. Carries only the status code, never the response. */
 class GitHubApiException(val statusCode: Int) : Exception("GitHub answered HTTP $statusCode")
 
 /**
- * Read-only GitHub REST calls. They stop when the calling coroutine is cancelled.
+ * GitHub REST calls; [triggerWorkflow] is the only one that changes anything.
+ * They stop when the calling coroutine is cancelled.
  * Never log anything from this class: every request carries the token.
  */
 class GitHubApi(private val http: OkHttpClient = OkHttpClient()) {
@@ -137,30 +149,54 @@ class GitHubApi(private val http: OkHttpClient = OkHttpClient()) {
      */
     suspend fun workflows(token: String, fullName: String): List<GitHubWorkflow>? =
         try {
-            get("/repos/$fullName/actions/workflows?per_page=100", token) { body ->
+            val workflows = get("/repos/$fullName/actions/workflows?per_page=100", token) { body ->
                 val array = JSONObject(body).getJSONArray("workflows")
                 List(array.length()) { index ->
                     val json = array.getJSONObject(index)
                     GitHubWorkflow(
+                        id = json.getLong("id"),
                         name = json.getString("name"),
                         path = json.getString("path"),
                         state = json.getString("state"),
+                        canTrigger = false,
                     )
                 }
+            }
+            // The list doesn't say which workflows can be started by hand; only their files do.
+            coroutineScope {
+                workflows.map { async { it.copy(canTrigger = canTrigger(token, fullName, it.path)) } }.awaitAll()
             }
         } catch (e: GitHubApiException) {
             if (e.statusCode == 403 || e.statusCode == 404) null else throw e
         }
 
+    /** False on any failure, so a file that can't be read never hides the workflow itself. */
+    private suspend fun canTrigger(token: String, fullName: String, path: String): Boolean =
+        try {
+            get("/repos/$fullName/contents/$path", token) { body ->
+                val content = JSONObject(body).getString("content")
+                hasManualTrigger(String(Base64.decode(content, Base64.DEFAULT)))
+            }
+        } catch (_: GitHubApiException) {
+            false
+        } catch (_: IOException) {
+            false
+        } catch (_: IllegalArgumentException) {
+            // Not valid base64.
+            false
+        }
+
+    /** Starts a run on [ref]. No inputs are sent, so GitHub uses the defaults in the workflow file. */
+    suspend fun triggerWorkflow(token: String, fullName: String, workflowId: Long, ref: String) {
+        val request = request("/repos/$fullName/actions/workflows/$workflowId/dispatches", token)
+            .post(OneShotJson(JSONObject().put("ref", ref)))
+            .build()
+        http.newCall(request).awaitBody()
+    }
+
     private suspend fun <T> get(path: String, token: String, parse: (String) -> T): T =
         withContext(Dispatchers.IO) {
-            val request = Request.Builder()
-                .url(BASE_URL + path)
-                .header("Authorization", "Bearer $token")
-                .header("Accept", "application/vnd.github+json")
-                .header("X-GitHub-Api-Version", "2022-11-28")
-                .build()
-            val body = http.newCall(request).awaitBody()
+            val body = http.newCall(request(path, token).build()).awaitBody()
             try {
                 parse(body)
             } catch (_: JSONException) {
@@ -168,6 +204,13 @@ class GitHubApi(private val http: OkHttpClient = OkHttpClient()) {
                 throw IOException("GitHub sent an unreadable answer")
             }
         }
+
+    private fun request(path: String, token: String): Request.Builder =
+        Request.Builder()
+            .url(BASE_URL + path)
+            .header("Authorization", "Bearer $token")
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
 
     private suspend fun Call.awaitBody(): String = suspendCancellableCoroutine { continuation ->
         continuation.invokeOnCancellation { cancel() }
@@ -192,6 +235,18 @@ class GitHubApi(private val http: OkHttpClient = OkHttpClient()) {
     /** Android's getString() turns a JSON null into the text "null", so check first. */
     private fun JSONObject.stringOrNull(name: String): String? =
         if (isNull(name)) null else getString(name)
+
+    /** OkHttp may resend other bodies when the connection drops, which could start a second run. */
+    private class OneShotJson(json: JSONObject) : RequestBody() {
+        private val bytes = json.toString().toByteArray()
+
+        override fun contentType(): MediaType = "application/json".toMediaType()
+        override fun contentLength(): Long = bytes.size.toLong()
+        override fun isOneShot(): Boolean = true
+        override fun writeTo(sink: BufferedSink) {
+            sink.write(bytes)
+        }
+    }
 
     private companion object {
         const val BASE_URL = "https://api.github.com"
