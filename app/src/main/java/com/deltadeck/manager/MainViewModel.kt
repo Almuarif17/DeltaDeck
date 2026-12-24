@@ -43,6 +43,8 @@ sealed interface DetailState {
         val runs: List<GitHubRun>,
         /** Null when this login isn't allowed to see them. */
         val secretNames: Set<String>?,
+        /** Null when this login isn't allowed to see them. */
+        val workflows: List<GitHubWorkflow>?,
     ) : DetailState
 }
 
@@ -157,6 +159,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     release = api.latestRelease(token, repo.fullName),
                     runs = api.recentRuns(token, repo.fullName),
                     secretNames = api.secretNames(token, repo.fullName),
+                    workflows = api.workflows(token, repo.fullName),
                 )
             }
             ui = ui.copy(detail = detail)
