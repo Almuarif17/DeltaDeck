@@ -21,13 +21,23 @@ data class UiState(
     val userCode: String? = null,
     val verificationUri: String? = null,
     val error: String? = null,
+    /** Shown on the logged-in screen only. */
+    val account: AccountState = AccountState.Loading,
 )
+
+sealed interface AccountState {
+    data object Loading : AccountState
+    data class Failed(val message: String) : AccountState
+    data class Loaded(val user: GitHubUser, val repos: List<GitHubRepo>) : AccountState
+}
 
 /** Lives longer than the activity, so rotating the phone doesn't interrupt a login. */
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val settings = SettingsStore(application)
     private val auth = GitHubAuth()
+    private val api = GitHubApi()
     private var loginJob: Job? = null
+    private var accountJob: Job? = null
 
     var ui by mutableStateOf(UiState())
         private set
@@ -45,6 +55,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } catch (_: IOException) {
                 UiState(Screen.SETUP, error = "Couldn't read the saved settings.")
             }
+            if (ui.screen == Screen.LOGGED_IN) refreshAccount()
         }
     }
 
@@ -81,6 +92,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 settings.saveToken(token)
                 ui = UiState(Screen.LOGGED_IN, ui.clientId)
+                refreshAccount()
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
@@ -101,15 +113,43 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         ui = UiState(Screen.SETUP, ui.clientId)
     }
 
-    /** Stops polling and deletes the saved token. */
+    /** Loads the user and repositories. The token stays inside this coroutine, never in [ui]. */
+    fun refreshAccount() {
+        accountJob?.cancel()
+        ui = ui.copy(account = AccountState.Loading)
+        accountJob = viewModelScope.launch {
+            val account = try {
+                val token = settings.token()
+                if (token == null) {
+                    AccountState.Failed("This phone can't read the saved login. Log out and log in again.")
+                } else {
+                    AccountState.Loaded(api.user(token), api.repos(token))
+                }
+            } catch (e: GitHubApiException) {
+                AccountState.Failed(
+                    if (e.statusCode == 401) {
+                        "GitHub rejected the saved login. Log out and log in again."
+                    } else {
+                        "GitHub answered with error ${e.statusCode}. Press Refresh to try again."
+                    },
+                )
+            } catch (_: IOException) {
+                AccountState.Failed("Couldn't get an answer from GitHub. Press Refresh to try again.")
+            }
+            ui = ui.copy(account = account)
+        }
+    }
+
+    /** Stops polling and loading, and deletes the saved token. */
     fun logout() {
         loginJob?.cancel()
+        accountJob?.cancel()
         viewModelScope.launch {
             ui = try {
                 settings.clearToken()
                 UiState(Screen.LOGIN, ui.clientId)
             } catch (_: IOException) {
-                ui.copy(error = "Couldn't delete the saved token. Try again.")
+                ui.copy(account = AccountState.Failed("Couldn't delete the saved token. Try again."))
             }
         }
     }
