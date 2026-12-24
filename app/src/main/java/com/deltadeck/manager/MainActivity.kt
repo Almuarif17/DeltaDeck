@@ -11,6 +11,7 @@ import androidx.activity.viewModels
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
@@ -81,7 +82,11 @@ private fun App(viewModel: MainViewModel, openPage: (String) -> Unit) {
                     onChangeClientId = viewModel::changeClientId,
                     openPage = openPage,
                 )
-                Screen.LOGGED_IN -> LoggedInScreen(onLogout = viewModel::logout)
+                Screen.LOGGED_IN -> LoggedInScreen(
+                    account = ui.account,
+                    onRefresh = viewModel::refreshAccount,
+                    onLogout = viewModel::logout,
+                )
             }
             ui.error?.let { Text(text = it, color = MaterialTheme.colorScheme.error) }
         }
@@ -131,8 +136,32 @@ private fun LoginScreen(
 }
 
 @Composable
-private fun LoggedInScreen(onLogout: () -> Unit) {
-    Text(text = "Logged in - token saved")
-    Text(text = "Fleet - coming next")
-    OutlinedButton(onClick = onLogout) { Text(text = "Logout") }
+private fun LoggedInScreen(account: AccountState, onRefresh: () -> Unit, onLogout: () -> Unit) {
+    // Something is shown here in every state, so the buttons don't jump during a refresh.
+    when (account) {
+        AccountState.Loading -> Text(text = "Loading...", style = MaterialTheme.typography.titleLarge)
+        is AccountState.Failed -> Text(text = account.message, color = MaterialTheme.colorScheme.error)
+        is AccountState.Loaded -> {
+            val name = account.user.name?.let { " ($it)" }.orEmpty()
+            Text(text = "@${account.user.login}$name", style = MaterialTheme.typography.titleLarge)
+        }
+    }
+    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Button(onClick = onRefresh) { Text(text = "Refresh") }
+        OutlinedButton(onClick = onLogout) { Text(text = "Logout") }
+    }
+    if (account is AccountState.Loaded) {
+        if (account.repos.isEmpty()) Text(text = "No repositories yet")
+        account.repos.forEach { RepoRow(it) }
+    }
+}
+
+@Composable
+private fun RepoRow(repo: GitHubRepo) {
+    val visibility = if (repo.isPrivate) "Private" else "Public"
+    val updated = repo.updatedAt?.let { ", updated ${it.take(10)}" }.orEmpty()
+    Column {
+        Text(text = repo.name, style = MaterialTheme.typography.titleMedium)
+        Text(text = visibility + updated, style = MaterialTheme.typography.bodyMedium)
+    }
 }
