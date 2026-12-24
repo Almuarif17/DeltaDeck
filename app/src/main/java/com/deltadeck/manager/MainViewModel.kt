@@ -11,6 +11,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
+private const val NO_ANSWER = "Couldn't get an answer from GitHub. Press Refresh to try again."
+
 enum class Screen { LOADING, SETUP, LOGIN, LOGGED_IN }
 
 data class UiState(
@@ -26,6 +28,8 @@ data class UiState(
     /** The repository whose detail screen is open, or null while the list is shown. */
     val openRepo: GitHubRepo? = null,
     val detail: DetailState = DetailState.Loading,
+    /** Kept outside [detail], so a refresh can't enable the buttons while a request is running. */
+    val trigger: TriggerState = TriggerState.Idle,
 )
 
 sealed interface AccountState {
@@ -46,6 +50,14 @@ sealed interface DetailState {
         /** Null when this login isn't allowed to see them. */
         val workflows: List<GitHubWorkflow>?,
     ) : DetailState
+}
+
+/** Starting a workflow by hand, from the question to GitHub's answer. */
+sealed interface TriggerState {
+    data object Idle : TriggerState
+    data class Confirming(val workflow: GitHubWorkflow) : TriggerState
+    data object Sending : TriggerState
+    data class Finished(val workflowId: Long, val message: String, val failed: Boolean) : TriggerState
 }
 
 /** Lives longer than the activity, so rotating the phone doesn't interrupt a login. */
@@ -152,7 +164,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun refreshDetail() {
         val repo = ui.openRepo ?: return
         detailJob?.cancel()
-        ui = ui.copy(detail = DetailState.Loading)
+        ui = ui.copy(
+            detail = DetailState.Loading,
+            trigger = if (ui.trigger == TriggerState.Sending) ui.trigger else TriggerState.Idle,
+        )
         detailJob = viewModelScope.launch {
             val detail = withToken<DetailState>(DetailState::Failed) { token ->
                 DetailState.Loaded(
@@ -165,6 +180,45 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             ui = ui.copy(detail = detail)
         }
     }
+
+    /** Only asks the user; nothing is sent before [confirmTrigger]. */
+    fun askToTrigger(workflow: GitHubWorkflow) {
+        if (ui.trigger != TriggerState.Sending) ui = ui.copy(trigger = TriggerState.Confirming(workflow))
+    }
+
+    fun cancelTrigger() {
+        if (ui.trigger is TriggerState.Confirming) ui = ui.copy(trigger = TriggerState.Idle)
+    }
+
+    /** Starts the workflow the user was asked about. A second tap finds no question and does nothing. */
+    fun confirmTrigger() {
+        val repo = ui.openRepo ?: return
+        val workflow = (ui.trigger as? TriggerState.Confirming)?.workflow ?: return
+        ui = ui.copy(trigger = TriggerState.Sending)
+        // Not stopped by Back or Refresh: GitHub may already have started the run.
+        viewModelScope.launch {
+            withToken<Unit>(
+                // A login problem concerns the whole screen, as with every other call.
+                failed = { ui = ui.copy(detail = DetailState.Failed(it), trigger = TriggerState.Idle) },
+            ) { token ->
+                val result = trigger(token, repo, workflow)
+                ui = ui.copy(trigger = result)
+            }
+        }
+    }
+
+    private suspend fun trigger(token: String, repo: GitHubRepo, workflow: GitHubWorkflow): TriggerState =
+        try {
+            val ref = repo.defaultBranch
+            api.triggerWorkflow(token, repo.fullName, workflow.id, ref)
+            TriggerState.Finished(workflow.id, "Triggered ${workflow.name} ($ref)", failed = false)
+        } catch (e: GitHubApiException) {
+            if (e.statusCode == 401) throw e
+            val message = "Could not trigger ${workflow.name} (HTTP ${e.statusCode})"
+            TriggerState.Finished(workflow.id, message, failed = true)
+        } catch (_: IOException) {
+            TriggerState.Finished(workflow.id, NO_ANSWER, failed = true)
+        }
 
     /** Back to the list, which is still loaded. */
     fun closeRepo() {
@@ -211,7 +265,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 },
             )
         } catch (_: IOException) {
-            failed("Couldn't get an answer from GitHub. Press Refresh to try again.")
+            failed(NO_ANSWER)
         }
 
     private fun loginFailed(message: String?) {

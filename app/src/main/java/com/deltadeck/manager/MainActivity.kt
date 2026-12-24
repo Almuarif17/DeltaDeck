@@ -20,6 +20,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -35,6 +36,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 
 /** The repository secrets a signed Android release needs. */
@@ -79,6 +81,10 @@ private fun App(viewModel: MainViewModel, openPage: (String) -> Unit) {
         DetailScreen(
             repo = ui.openRepo,
             detail = ui.detail,
+            trigger = ui.trigger,
+            onTrigger = viewModel::askToTrigger,
+            onCancelTrigger = viewModel::cancelTrigger,
+            onConfirmTrigger = viewModel::confirmTrigger,
             onBack = viewModel::closeRepo,
             onRefresh = viewModel::refreshDetail,
         )
@@ -197,11 +203,18 @@ private fun RepoRow(repo: GitHubRepo, onClick: () -> Unit) {
 private fun DetailScreen(
     repo: GitHubRepo,
     detail: DetailState,
+    trigger: TriggerState,
+    onTrigger: (GitHubWorkflow) -> Unit,
+    onCancelTrigger: () -> Unit,
+    onConfirmTrigger: () -> Unit,
     onBack: () -> Unit,
     onRefresh: () -> Unit,
 ) {
     // The phone's own back gesture also returns to the list instead of closing the app.
     BackHandler(onBack = onBack)
+    if (trigger is TriggerState.Confirming) {
+        TriggerDialog(trigger.workflow, repo, onCancel = onCancelTrigger, onConfirm = onConfirmTrigger)
+    }
     Scaffold { innerPadding ->
         Column(modifier = Modifier.padding(innerPadding).padding(horizontal = 24.dp)) {
             // Above the scrolling part, so Back stays visible however long the content is.
@@ -235,7 +248,7 @@ private fun DetailScreen(
                         when {
                             detail.workflows == null -> Text(text = "Workflows unavailable")
                             detail.workflows.isEmpty() -> Text(text = "No workflows found")
-                            else -> detail.workflows.forEach { WorkflowRow(it) }
+                            else -> detail.workflows.forEach { WorkflowRow(it, trigger, onTrigger = { onTrigger(it) }) }
                         }
                     }
                 }
@@ -287,12 +300,42 @@ private fun SigningSecrets(secretNames: Set<String>?) {
 }
 
 @Composable
-private fun WorkflowRow(workflow: GitHubWorkflow) {
+private fun WorkflowRow(workflow: GitHubWorkflow, trigger: TriggerState, onTrigger: () -> Unit) {
     Column {
         Text(text = workflow.name)
         Text(
             text = "${workflow.path} - ${workflow.state}",
             style = MaterialTheme.typography.bodyMedium,
         )
+        if (workflow.canTrigger) {
+            OutlinedButton(onClick = onTrigger, enabled = trigger != TriggerState.Sending) {
+                Text(text = "Trigger")
+            }
+        }
+        // Next to the button that was pressed, so it's in view however long the list is.
+        if (trigger is TriggerState.Finished && trigger.workflowId == workflow.id) {
+            Text(
+                text = trigger.message,
+                color = if (trigger.failed) MaterialTheme.colorScheme.error else Color.Unspecified,
+            )
+        }
     }
+}
+
+@Composable
+private fun TriggerDialog(
+    workflow: GitHubWorkflow,
+    repo: GitHubRepo,
+    onCancel: () -> Unit,
+    onConfirm: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onCancel,
+        confirmButton = { TextButton(onClick = onConfirm) { Text(text = "Trigger") } },
+        dismissButton = { TextButton(onClick = onCancel) { Text(text = "Cancel") } },
+        title = { Text(text = "Trigger this workflow?") },
+        text = {
+            Text(text = "Workflow: ${workflow.name}\nRepository: ${repo.fullName}\nRef: ${repo.defaultBranch}")
+        },
+    )
 }
