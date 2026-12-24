@@ -18,10 +18,30 @@ data class GitHubUser(val login: String, val name: String?)
 
 data class GitHubRepo(
     val name: String,
+    /** owner/name, as used in API paths. */
+    val fullName: String,
     val isPrivate: Boolean,
     val defaultBranch: String,
     /** ISO 8601 in UTC, e.g. 2026-12-24T01:36:49Z. */
     val updatedAt: String?,
+)
+
+data class GitHubRelease(
+    val tag: String,
+    /** The tag again when the release has no name of its own. */
+    val name: String,
+    val publishedAt: String?,
+    val assetNames: List<String>,
+)
+
+data class GitHubRun(
+    val name: String,
+    /** For example queued, in_progress or completed. */
+    val status: String,
+    /** For example success or failure; null until the run has finished. */
+    val conclusion: String?,
+    val event: String,
+    val createdAt: String,
 )
 
 /** GitHub answered with an error status. Carries only the status code, never the response. */
@@ -46,9 +66,44 @@ class GitHubApi(private val http: OkHttpClient = OkHttpClient()) {
                 val json = array.getJSONObject(index)
                 GitHubRepo(
                     name = json.getString("name"),
+                    fullName = json.getString("full_name"),
                     isPrivate = json.getBoolean("private"),
                     defaultBranch = json.getString("default_branch"),
                     updatedAt = json.stringOrNull("updated_at"),
+                )
+            }
+        }
+
+    /** Null when the repository has no published release. */
+    suspend fun latestRelease(token: String, fullName: String): GitHubRelease? =
+        try {
+            get("/repos/$fullName/releases/latest", token) { body ->
+                val json = JSONObject(body)
+                val tag = json.getString("tag_name")
+                val assets = json.getJSONArray("assets")
+                GitHubRelease(
+                    tag = tag,
+                    name = json.stringOrNull("name")?.ifBlank { null } ?: tag,
+                    publishedAt = json.stringOrNull("published_at"),
+                    assetNames = List(assets.length()) { assets.getJSONObject(it).getString("name") },
+                )
+            }
+        } catch (e: GitHubApiException) {
+            if (e.statusCode == 404) null else throw e
+        }
+
+    /** The 5 newest workflow runs. */
+    suspend fun recentRuns(token: String, fullName: String): List<GitHubRun> =
+        get("/repos/$fullName/actions/runs?per_page=5", token) { body ->
+            val array = JSONObject(body).getJSONArray("workflow_runs")
+            List(array.length()) { index ->
+                val json = array.getJSONObject(index)
+                GitHubRun(
+                    name = json.stringOrNull("name") ?: "Unnamed workflow",
+                    status = json.stringOrNull("status") ?: "unknown",
+                    conclusion = json.stringOrNull("conclusion"),
+                    event = json.getString("event"),
+                    createdAt = json.getString("created_at"),
                 )
             }
         }
