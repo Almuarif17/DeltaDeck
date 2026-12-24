@@ -37,6 +37,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 
+/** The repository secrets a signed Android release needs. */
+private val SIGNING_SECRETS = listOf(
+    "ANDROID_KEYSTORE_BASE64",
+    "ANDROID_KEYSTORE_PASSWORD",
+    "KEY_ALIAS",
+    "KEY_PASSWORD",
+)
+
 class MainActivity : ComponentActivity() {
     private val viewModel: MainViewModel by viewModels()
 
@@ -221,6 +229,8 @@ private fun DetailScreen(
                         Text(text = "Recent runs", style = MaterialTheme.typography.titleMedium)
                         if (detail.runs.isEmpty()) Text(text = "No workflow runs yet")
                         detail.runs.forEach { RunRow(it) }
+                        Text(text = "Signing secrets", style = MaterialTheme.typography.titleMedium)
+                        SigningSecrets(detail.secretNames)
                     }
                 }
             }
@@ -253,5 +263,19 @@ private fun RunRow(run: GitHubRun) {
             text = "${run.event}, ${run.createdAt.take(10)}",
             style = MaterialTheme.typography.bodyMedium,
         )
+    }
+}
+
+@Composable
+private fun SigningSecrets(secretNames: Set<String>?) {
+    if (secretNames == null) {
+        Text(text = "Secrets status unavailable")
+        return
+    }
+    Column {
+        SIGNING_SECRETS.forEach { name ->
+            val status = if (name in secretNames) "Present" else "Missing"
+            Text(text = "$name - $status")
+        }
     }
 }
