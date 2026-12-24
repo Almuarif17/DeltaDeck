@@ -41,8 +41,8 @@ import androidx.compose.ui.unit.dp
 private val SIGNING_SECRETS = listOf(
     "ANDROID_KEYSTORE_BASE64",
     "ANDROID_KEYSTORE_PASSWORD",
-    "KEY_ALIAS",
-    "KEY_PASSWORD",
+    "ANDROID_KEY_ALIAS",
+    "ANDROID_KEY_PASSWORD",
 )
 
 class MainActivity : ComponentActivity() {
