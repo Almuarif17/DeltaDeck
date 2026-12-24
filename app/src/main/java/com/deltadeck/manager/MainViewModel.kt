@@ -37,8 +37,13 @@ sealed interface AccountState {
 sealed interface DetailState {
     data object Loading : DetailState
     data class Failed(val message: String) : DetailState
-    /** [release] is null when nothing has been released yet. */
-    data class Loaded(val release: GitHubRelease?, val runs: List<GitHubRun>) : DetailState
+    data class Loaded(
+        /** Null when nothing has been released yet. */
+        val release: GitHubRelease?,
+        val runs: List<GitHubRun>,
+        /** Null when this login isn't allowed to see them. */
+        val secretNames: Set<String>?,
+    ) : DetailState
 }
 
 /** Lives longer than the activity, so rotating the phone doesn't interrupt a login. */
@@ -141,7 +146,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         refreshDetail()
     }
 
-    /** Loads the latest release and recent runs of the open repository. */
+    /** Loads everything the detail screen shows about the open repository. */
     fun refreshDetail() {
         val repo = ui.openRepo ?: return
         detailJob?.cancel()
@@ -151,6 +156,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 DetailState.Loaded(
                     release = api.latestRelease(token, repo.fullName),
                     runs = api.recentRuns(token, repo.fullName),
+                    secretNames = api.secretNames(token, repo.fullName),
                 )
             }
             ui = ui.copy(detail = detail)

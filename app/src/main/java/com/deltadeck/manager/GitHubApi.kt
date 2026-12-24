@@ -108,6 +108,21 @@ class GitHubApi(private val http: OkHttpClient = OkHttpClient()) {
             }
         }
 
+    /**
+     * Names of the repository's Actions secrets; GitHub never returns their values.
+     * Null when this login isn't allowed to see them.
+     */
+    suspend fun secretNames(token: String, fullName: String): Set<String>? =
+        try {
+            // 100 is also the most a repository can have, so there is never a second page.
+            get("/repos/$fullName/actions/secrets?per_page=100", token) { body ->
+                val array = JSONObject(body).getJSONArray("secrets")
+                List(array.length()) { array.getJSONObject(it).getString("name") }.toSet()
+            }
+        } catch (e: GitHubApiException) {
+            if (e.statusCode == 403 || e.statusCode == 404) null else throw e
+        }
+
     private suspend fun <T> get(path: String, token: String, parse: (String) -> T): T =
         withContext(Dispatchers.IO) {
             val request = Request.Builder()
