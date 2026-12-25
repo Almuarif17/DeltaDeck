@@ -12,6 +12,7 @@ import androidx.activity.viewModels
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -22,6 +23,9 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -35,6 +39,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
@@ -85,6 +90,7 @@ private fun App(viewModel: MainViewModel, openPage: (String) -> Unit) {
             onTrigger = viewModel::askToTrigger,
             onCancelTrigger = viewModel::cancelTrigger,
             onConfirmTrigger = viewModel::confirmTrigger,
+            onValueChangeTrigger = viewModel::updateTriggerValue,
             onBack = viewModel::closeRepo,
             onRefresh = viewModel::refreshDetail,
         )
@@ -207,13 +213,20 @@ private fun DetailScreen(
     onTrigger: (GitHubWorkflow) -> Unit,
     onCancelTrigger: () -> Unit,
     onConfirmTrigger: () -> Unit,
+    onValueChangeTrigger: (String, String) -> Unit,
     onBack: () -> Unit,
     onRefresh: () -> Unit,
 ) {
     // The phone's own back gesture also returns to the list instead of closing the app.
     BackHandler(onBack = onBack)
     if (trigger is TriggerState.Confirming) {
-        TriggerDialog(trigger.workflow, repo, onCancel = onCancelTrigger, onConfirm = onConfirmTrigger)
+        TriggerDialog(
+            trigger = trigger,
+            repo = repo,
+            onCancel = onCancelTrigger,
+            onConfirm = onConfirmTrigger,
+            onValueChange = onValueChangeTrigger,
+        )
     }
     Scaffold { innerPadding ->
         Column(modifier = Modifier.padding(innerPadding).padding(horizontal = 24.dp)) {
@@ -324,18 +337,90 @@ private fun WorkflowRow(workflow: GitHubWorkflow, trigger: TriggerState, onTrigg
 
 @Composable
 private fun TriggerDialog(
-    workflow: GitHubWorkflow,
+    trigger: TriggerState.Confirming,
     repo: GitHubRepo,
     onCancel: () -> Unit,
     onConfirm: () -> Unit,
+    onValueChange: (String, String) -> Unit,
 ) {
+    val workflow = trigger.workflow
     AlertDialog(
         onDismissRequest = onCancel,
-        confirmButton = { TextButton(onClick = onConfirm) { Text(text = "Trigger") } },
+        confirmButton = {
+            TextButton(onClick = onConfirm, enabled = trigger.canConfirm) {
+                Text(text = "Trigger")
+            }
+        },
         dismissButton = { TextButton(onClick = onCancel) { Text(text = "Cancel") } },
         title = { Text(text = "Trigger this workflow?") },
         text = {
-            Text(text = "Workflow: ${workflow.name}\nRepository: ${repo.fullName}\nRef: ${repo.defaultBranch}")
+            val header =
+                "Workflow: ${workflow.name}\nRepository: ${repo.fullName}\nRef: ${repo.defaultBranch}"
+            if (workflow.inputs.isEmpty()) {
+                // Keep the Step 2f dialog unchanged when the file declares no inputs.
+                Text(text = header)
+            } else {
+                Column {
+                    Text(text = header)
+                    workflow.inputs.forEach { input ->
+                        TriggerInputField(
+                            input = input,
+                            value = trigger.values[input.name].orEmpty(),
+                            onValueChange = { onValueChange(input.name, it) },
+                        )
+                    }
+                }
+            }
         },
     )
+}
+
+@Composable
+private fun TriggerInputField(
+    input: WorkflowInput,
+    value: String,
+    onValueChange: (String) -> Unit,
+) {
+    val label = input.description?.ifBlank { null } ?: input.name
+    when (input.type) {
+        WorkflowInputType.CHOICE -> {
+            var expanded by rememberSaveable { mutableStateOf(false) }
+            Column {
+                Text(text = label, style = MaterialTheme.typography.bodyMedium)
+                Box {
+                    OutlinedButton(
+                        onClick = { expanded = true },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(text = value.ifEmpty { input.name })
+                    }
+                    DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                        input.options.forEach { option ->
+                            DropdownMenuItem(
+                                text = { Text(text = option) },
+                                onClick = {
+                                    onValueChange(option)
+                                    expanded = false
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        WorkflowInputType.BOOLEAN -> Row(verticalAlignment = Alignment.CenterVertically) {
+            Checkbox(
+                checked = value.equals("true", ignoreCase = true),
+                onCheckedChange = { onValueChange(it.toString()) },
+            )
+            Text(text = label)
+        }
+        else -> OutlinedTextField(
+            value = value,
+            onValueChange = onValueChange,
+            modifier = Modifier.fillMaxWidth(),
+            label = { Text(text = label) },
+            singleLine = true,
+        )
+    }
 }
