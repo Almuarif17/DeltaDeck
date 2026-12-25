@@ -201,9 +201,9 @@ class GitHubApi(private val http: OkHttpClient = OkHttpClient()) {
         http.newCall(request).awaitBody()
     }
 
-    /** The 5 newest workflow runs. */
+    /** The 20 newest workflow runs. */
     suspend fun recentRuns(token: String, fullName: String): List<GitHubRun> =
-        get("/repos/$fullName/actions/runs?per_page=5", token) { body ->
+        get("/repos/$fullName/actions/runs?per_page=20", token) { body ->
             val array = JSONObject(body).getJSONArray("workflow_runs")
             List(array.length()) { index -> parseRun(array.getJSONObject(index)) }
         }
