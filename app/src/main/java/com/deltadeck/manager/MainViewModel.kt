@@ -249,7 +249,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     /** Copies the asset's exact browser_download_url; it never opens the URL. */
     fun copyReleaseAsset(asset: GitHubReleaseAsset) {
         val url = asset.browserDownloadUrl ?: return
-        val clipboard = application.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        val clipboard = getApplication<Application>().getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
             ?: return
         clipboard.setPrimaryClip(ClipData.newPlainText(asset.name, url))
         val name = asset.name
