@@ -37,6 +37,9 @@ data class UiState(
     /** Kept outside [detail], so a refresh can't enable the buttons while a request is running. */
     val trigger: TriggerState = TriggerState.Idle,
     val releaseTag: ReleaseTagState = ReleaseTagState(),
+    /** The tapped run; the repository detail remains loaded underneath it. */
+    val openRun: GitHubRun? = null,
+    val runDetail: RunDetailState = RunDetailState.Idle,
 )
 
 sealed interface AccountState {
@@ -85,6 +88,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var loginJob: Job? = null
     private var accountJob: Job? = null
     private var detailJob: Job? = null
+    private var runJob: Job? = null
+    private var runGeneration = 0L
 
     var ui by mutableStateOf(UiState())
         private set
@@ -173,7 +178,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun openRepo(repo: GitHubRepo) {
-        ui = ui.copy(openRepo = repo)
+        runGeneration++
+        runJob?.cancel()
+        ui = ui.copy(openRepo = repo, openRun = null, runDetail = RunDetailState.Idle)
         refreshDetail()
     }
 
@@ -215,6 +222,48 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             ui = ui.copy(detail = detail, releaseTag = releaseTag)
         }
+    }
+
+    /** Opens only the run detail; the repository detail stays loaded for Back. */
+    fun openRun(run: GitHubRun) {
+        ui = ui.copy(openRun = run, runDetail = RunDetailState.Loading)
+        refreshRun()
+    }
+
+    /** Re-fetches the run and jobs without requesting the repository's run list again. */
+    fun refreshRun() {
+        val repo = ui.openRepo ?: return
+        val run = ui.openRun ?: return
+        val generation = ++runGeneration
+        runJob?.cancel()
+        ui = ui.copy(runDetail = RunDetailState.Loading)
+        runJob = viewModelScope.launch {
+            val result = withToken<RunDetailState?>(
+                failed = { message ->
+                    if (generation == runGeneration) {
+                        // This is the same rejected-login text as the other screens; keep the token.
+                        ui = ui.copy(runDetail = RunDetailState.Failed(message))
+                    }
+                    null
+                },
+            ) { token ->
+                try {
+                    RunDetailState.Loaded(api.runDetail(token, repo.fullName, run.id))
+                } catch (e: GitHubApiException) {
+                    if (e.statusCode == 404) RunDetailState.NotFound else throw e
+                }
+            }
+            if (result != null && generation == runGeneration && ui.openRun?.id == run.id) {
+                ui = ui.copy(runDetail = result)
+            }
+        }
+    }
+
+    /** Back only leaves the run screen; repo detail, Trigger, and Create tag stay untouched. */
+    fun closeRun() {
+        runGeneration++
+        runJob?.cancel()
+        ui = ui.copy(openRun = null, runDetail = RunDetailState.Idle)
     }
 
     /** Only asks the user; nothing is sent before [confirmTrigger]. */
@@ -421,13 +470,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         detailJob?.cancel()
-        ui = ui.copy(openRepo = null)
+        runGeneration++
+        runJob?.cancel()
+        ui = ui.copy(openRepo = null, openRun = null, runDetail = RunDetailState.Idle)
     }
 
     /** Stops polling and loading, and deletes the saved token. */
     fun logout() {
         loginJob?.cancel()
         accountJob?.cancel()
+        runGeneration++
+        runJob?.cancel()
         viewModelScope.launch {
             ui = try {
                 settings.clearToken()
