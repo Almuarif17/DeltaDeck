@@ -12,6 +12,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 private const val NO_ANSWER = "Couldn't get an answer from GitHub. Press Refresh to try again."
+private const val DISPATCH_NO_ANSWER =
+    "No answer from GitHub. Check Recent runs before you trigger again."
 
 enum class Screen { LOADING, SETUP, LOGIN, LOGGED_IN }
 
@@ -55,7 +57,15 @@ sealed interface DetailState {
 /** Starting a workflow by hand, from the question to GitHub's answer. */
 sealed interface TriggerState {
     data object Idle : TriggerState
-    data class Confirming(val workflow: GitHubWorkflow) : TriggerState
+    data class Confirming(
+        val workflow: GitHubWorkflow,
+        val values: Map<String, String> = workflow.inputs.associate { it.name to it.initialValue() },
+    ) : TriggerState {
+        val canConfirm: Boolean
+            get() = workflow.inputs.all { input ->
+                !input.required || values[input.name]?.isNotEmpty() == true
+            }
+    }
     data object Sending : TriggerState
     data class Finished(val workflowId: Long, val message: String, val failed: Boolean) : TriggerState
 }
@@ -190,10 +200,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (ui.trigger is TriggerState.Confirming) ui = ui.copy(trigger = TriggerState.Idle)
     }
 
+    /** Changes one form value without sending anything. */
+    fun updateTriggerValue(name: String, value: String) {
+        val current = ui.trigger as? TriggerState.Confirming ?: return
+        if (current.workflow.inputs.none { it.name == name }) return
+        ui = ui.copy(trigger = current.copy(values = current.values + (name to value)))
+    }
+
     /** Starts the workflow the user was asked about. A second tap finds no question and does nothing. */
     fun confirmTrigger() {
         val repo = ui.openRepo ?: return
-        val workflow = (ui.trigger as? TriggerState.Confirming)?.workflow ?: return
+        val confirming = ui.trigger as? TriggerState.Confirming ?: return
+        if (!confirming.canConfirm) return
+        val workflow = confirming.workflow
         ui = ui.copy(trigger = TriggerState.Sending)
         // Not stopped by Back or Refresh: GitHub may already have started the run.
         viewModelScope.launch {
@@ -201,23 +220,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 // A login problem concerns the whole screen, as with every other call.
                 failed = { ui = ui.copy(detail = DetailState.Failed(it), trigger = TriggerState.Idle) },
             ) { token ->
-                val result = trigger(token, repo, workflow)
+                val result = trigger(token, repo, workflow, confirming.values)
                 ui = ui.copy(trigger = result)
             }
         }
     }
 
-    private suspend fun trigger(token: String, repo: GitHubRepo, workflow: GitHubWorkflow): TriggerState =
+    private suspend fun trigger(
+        token: String,
+        repo: GitHubRepo,
+        workflow: GitHubWorkflow,
+        values: Map<String, String>,
+    ): TriggerState =
         try {
             val ref = repo.defaultBranch
-            api.triggerWorkflow(token, repo.fullName, workflow.id, ref)
+            val inputs = workflow.inputs.associate { it.name to values[it.name].orEmpty() }
+            api.triggerWorkflow(token, repo.fullName, workflow.id, ref, inputs)
             TriggerState.Finished(workflow.id, "Triggered ${workflow.name} ($ref)", failed = false)
         } catch (e: GitHubApiException) {
             if (e.statusCode == 401) throw e
             val message = "Could not trigger ${workflow.name} (HTTP ${e.statusCode})"
             TriggerState.Finished(workflow.id, message, failed = true)
         } catch (_: IOException) {
-            TriggerState.Finished(workflow.id, NO_ANSWER, failed = true)
+            TriggerState.Finished(workflow.id, DISPATCH_NO_ANSWER, failed = true)
         }
 
     /** Back to the list, which is still loaded. */

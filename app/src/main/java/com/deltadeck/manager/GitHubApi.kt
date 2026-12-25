@@ -61,6 +61,8 @@ data class GitHubWorkflow(
     val state: String,
     /** Whether the workflow file allows starting it by hand. */
     val canTrigger: Boolean,
+    /** Inputs declared by workflow_dispatch, in the order written in the file. */
+    val inputs: List<WorkflowInput> = emptyList(),
 )
 
 /** GitHub answered with an error status. Carries only the status code, never the response. */
@@ -164,32 +166,66 @@ class GitHubApi(private val http: OkHttpClient = OkHttpClient()) {
             }
             // The list doesn't say which workflows can be started by hand; only their files do.
             coroutineScope {
-                workflows.map { async { it.copy(canTrigger = canTrigger(token, fullName, it.path)) } }.awaitAll()
+                workflows.map { workflow ->
+                    async {
+                        val details = workflowDetails(token, fullName, workflow.path)
+                        workflow.copy(canTrigger = details.first, inputs = details.second)
+                    }
+                }.awaitAll()
             }
         } catch (e: GitHubApiException) {
             if (e.statusCode == 403 || e.statusCode == 404) null else throw e
         }
 
     /** False on any failure, so a file that can't be read never hides the workflow itself. */
-    private suspend fun canTrigger(token: String, fullName: String, path: String): Boolean =
+    private suspend fun workflowDetails(
+        token: String,
+        fullName: String,
+        path: String,
+    ): Pair<Boolean, List<WorkflowInput>> =
         try {
             get("/repos/$fullName/contents/$path", token) { body ->
                 val content = JSONObject(body).getString("content")
-                hasManualTrigger(String(Base64.decode(content, Base64.DEFAULT)))
+                val yaml = String(Base64.decode(content, Base64.DEFAULT))
+                val canTrigger = hasManualTrigger(yaml)
+                // A bad inputs block must not hide an otherwise usable Trigger button.
+                val inputs = try {
+                    parseWorkflowInputs(yaml)
+                } catch (_: Exception) {
+                    emptyList()
+                }
+                canTrigger to inputs
             }
         } catch (_: GitHubApiException) {
-            false
+            false to emptyList()
         } catch (_: IOException) {
-            false
+            false to emptyList()
         } catch (_: IllegalArgumentException) {
             // Not valid base64.
-            false
+            false to emptyList()
         }
 
-    /** Starts a run on [ref]. No inputs are sent, so GitHub uses the defaults in the workflow file. */
-    suspend fun triggerWorkflow(token: String, fullName: String, workflowId: Long, ref: String) {
+    /**
+     * Starts a run on [ref]. Empty optional values are omitted; all supplied values are strings.
+     * An empty [inputs] map means the workflow declared no inputs, so the key is omitted too.
+     */
+    suspend fun triggerWorkflow(
+        token: String,
+        fullName: String,
+        workflowId: Long,
+        ref: String,
+        inputs: Map<String, String> = emptyMap(),
+    ) {
+        val body = JSONObject().put("ref", ref)
+        if (inputs.isNotEmpty()) {
+            val values = JSONObject()
+            inputs.forEach { (name, value) ->
+                if (value.isNotEmpty()) values.put(name, value)
+            }
+            body.put("inputs", values)
+        }
         val request = request("/repos/$fullName/actions/workflows/$workflowId/dispatches", token)
-            .post(OneShotJson(JSONObject().put("ref", ref)))
+            .post(OneShotJson(body))
             .build()
         http.newCall(request).awaitBody()
     }
