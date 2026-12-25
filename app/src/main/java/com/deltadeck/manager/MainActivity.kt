@@ -9,6 +9,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
@@ -80,8 +81,17 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun App(viewModel: MainViewModel, openPage: (String) -> Unit) {
     val ui = viewModel.ui
-    // Kept outside the branch below, so Back returns to the same place in the list.
+    // Kept outside the branches below, so Back returns to the same place in each screen.
     val scrollState = rememberScrollState()
+    val repoScrollState = rememberScrollState()
+    if (ui.openRun != null) {
+        RunDetailScreen(
+            state = ui.runDetail,
+            onBack = viewModel::closeRun,
+            onRefresh = viewModel::refreshRun,
+        )
+        return
+    }
     if (ui.openRepo != null) {
         DetailScreen(
             repo = ui.openRepo,
@@ -99,6 +109,8 @@ private fun App(viewModel: MainViewModel, openPage: (String) -> Unit) {
             onVersionCodeChange = viewModel::updateVersionCode,
             onBack = viewModel::closeRepo,
             onRefresh = viewModel::refreshDetail,
+            onOpenRun = viewModel::openRun,
+            scrollState = repoScrollState,
         )
         return
     }
@@ -228,6 +240,8 @@ private fun DetailScreen(
     onVersionCodeChange: (String) -> Unit,
     onBack: () -> Unit,
     onRefresh: () -> Unit,
+    onOpenRun: (GitHubRun) -> Unit = {},
+    scrollState: ScrollState,
 ) {
     // The phone's own back gesture also returns to the list instead of closing the app.
     BackHandler(onBack = onBack)
@@ -261,7 +275,7 @@ private fun DetailScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .verticalScroll(rememberScrollState())
+                    .verticalScroll(scrollState)
                     .padding(bottom = 24.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
@@ -274,7 +288,7 @@ private fun DetailScreen(
                         if (detail.release == null) Text(text = "No releases yet") else ReleaseInfo(detail.release)
                         Text(text = "Recent runs", style = MaterialTheme.typography.titleMedium)
                         if (detail.runs.isEmpty()) Text(text = "No workflow runs yet")
-                        detail.runs.forEach { RunRow(it) }
+                        detail.runs.forEach { run -> RunRow(run, onClick = { onOpenRun(run) }) }
                         Text(text = "Signing secrets", style = MaterialTheme.typography.titleMedium)
                         SigningSecrets(detail.secretNames)
                         Text(text = "Workflows", style = MaterialTheme.typography.titleMedium)
@@ -312,16 +326,85 @@ private fun ReleaseInfo(release: GitHubRelease) {
 }
 
 @Composable
-private fun RunRow(run: GitHubRun) {
+private fun RunRow(run: GitHubRun, onClick: () -> Unit = {}) {
     // "completed / success" once finished, just "in progress" or "queued" before that.
     val state = listOfNotNull(run.status, run.conclusion).joinToString(" / ").replace('_', ' ')
-    Column {
+    Column(modifier = Modifier.fillMaxWidth().clickable(onClick = onClick)) {
         Text(text = "${run.name} - $state")
         Text(
             text = "${run.event}, ${run.createdAt.take(10)}",
             style = MaterialTheme.typography.bodyMedium,
         )
     }
+}
+
+@Composable
+private fun RunDetailScreen(
+    state: RunDetailState,
+    onBack: () -> Unit,
+    onRefresh: () -> Unit,
+) {
+    BackHandler(onBack = onBack)
+    Scaffold { innerPadding ->
+        Column(modifier = Modifier.padding(innerPadding).padding(horizontal = 24.dp)) {
+            Row(
+                modifier = Modifier.padding(vertical = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                OutlinedButton(onClick = onBack) { Text(text = "Back") }
+                Button(onClick = onRefresh) { Text(text = "Refresh") }
+            }
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                val message = runDetailMessage(state)
+                if (message != null) {
+                    Text(
+                        text = message,
+                        color = if (state is RunDetailState.NotFound || state is RunDetailState.Failed) {
+                            MaterialTheme.colorScheme.error
+                        } else {
+                            Color.Unspecified
+                        },
+                    )
+                } else if (state is RunDetailState.Loaded) {
+                    RunDetailContent(state.detail)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RunDetailContent(detail: GitHubRunDetail) {
+    val run = detail.run
+    Text(text = run.name, style = MaterialTheme.typography.titleLarge)
+    Text(text = "Event: ${run.event}")
+    Text(text = "Ref: ${run.ref}")
+    Text(text = "Status: ${runStatusText(run.status, run.conclusion)}")
+    Text(text = "Created: ${run.createdAt}")
+    if (detail.jobs.isEmpty()) Text(text = "No jobs found")
+    detail.jobs.forEach { job ->
+        Column {
+            Text(
+                text = runJobText(job),
+                style = MaterialTheme.typography.titleMedium,
+            )
+            job.steps.forEach { step -> RunStepRow(step) }
+        }
+    }
+}
+
+@Composable
+private fun RunStepRow(step: GitHubRunStep) {
+    Text(
+        text = runStepText(step),
+        color = if (step.failed) MaterialTheme.colorScheme.error else Color.Unspecified,
+    )
 }
 
 @Composable

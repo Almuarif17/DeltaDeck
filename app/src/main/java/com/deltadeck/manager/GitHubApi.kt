@@ -56,6 +56,10 @@ data class GitHubRun(
     val conclusion: String?,
     val event: String,
     val createdAt: String,
+    /** The id used by the run-detail endpoints; zero only for older synthetic list data. */
+    val id: Long = 0L,
+    /** Branch or tag, as returned by GitHub. */
+    val ref: String = "",
 )
 
 data class GitHubWorkflow(
@@ -201,17 +205,19 @@ class GitHubApi(private val http: OkHttpClient = OkHttpClient()) {
     suspend fun recentRuns(token: String, fullName: String): List<GitHubRun> =
         get("/repos/$fullName/actions/runs?per_page=5", token) { body ->
             val array = JSONObject(body).getJSONArray("workflow_runs")
-            List(array.length()) { index ->
-                val json = array.getJSONObject(index)
-                GitHubRun(
-                    name = json.stringOrNull("name") ?: "Unnamed workflow",
-                    status = json.stringOrNull("status") ?: "unknown",
-                    conclusion = json.stringOrNull("conclusion"),
-                    event = json.getString("event"),
-                    createdAt = json.getString("created_at"),
-                )
-            }
+            List(array.length()) { index -> parseRun(array.getJSONObject(index)) }
         }
+
+    /** One run and its jobs. Both requests are read-only GETs. */
+    suspend fun runDetail(token: String, fullName: String, runId: Long): GitHubRunDetail {
+        val run = get("/repos/$fullName/actions/runs/$runId", token) { body ->
+            parseRun(JSONObject(body), requireDetail = true)
+        }
+        val jobs = get("/repos/$fullName/actions/runs/$runId/jobs?per_page=100", token) { body ->
+            parseRunJobs(JSONObject(body))
+        }
+        return GitHubRunDetail(run = run, jobs = jobs)
+    }
 
     /**
      * Names of the repository's Actions secrets; GitHub never returns their values.
@@ -313,6 +319,54 @@ class GitHubApi(private val http: OkHttpClient = OkHttpClient()) {
         http.newCall(request).awaitBody()
     }
 
+    private fun parseRun(json: JSONObject, requireDetail: Boolean = false): GitHubRun {
+        // Keep the recent-list fallback unchanged; only the detail response needs these fields.
+        val name = json.stringOrNull("name")
+            ?: if (requireDetail) json.stringOrNull("display_title") else null
+        val status = json.stringOrNull("status")
+        val ref = json.stringOrNull("head_branch") ?: json.stringOrNull("ref")
+        if (requireDetail) {
+            if (name == null) throw JSONException("Missing run name")
+            if (status == null) throw JSONException("Missing run status")
+            if (ref == null) throw JSONException("Missing run ref")
+        }
+        return GitHubRun(
+            name = name ?: "Unnamed workflow",
+            status = status ?: "unknown",
+            conclusion = json.stringOrNull("conclusion"),
+            event = if (requireDetail) json.requiredString("event") else json.getString("event"),
+            createdAt = if (requireDetail) {
+                json.requiredString("created_at")
+            } else {
+                json.getString("created_at")
+            },
+            id = if (requireDetail) json.getLong("id") else json.optLong("id"),
+            ref = ref.orEmpty(),
+        )
+    }
+
+    private fun parseRunJobs(json: JSONObject): List<GitHubRunJob> {
+        val jobs = json.getJSONArray("jobs")
+        return List(jobs.length()) { index ->
+            val job = jobs.getJSONObject(index)
+            val steps = job.getJSONArray("steps")
+            GitHubRunJob(
+                name = job.requiredString("name"),
+                status = job.requiredString("status"),
+                conclusion = job.stringOrNull("conclusion"),
+                steps = List(steps.length()) { stepIndex ->
+                    val step = steps.getJSONObject(stepIndex)
+                    GitHubRunStep(
+                        number = step.getInt("number"),
+                        name = step.requiredString("name"),
+                        status = step.requiredString("status"),
+                        conclusion = step.stringOrNull("conclusion"),
+                    )
+                },
+            )
+        }
+    }
+
     private suspend fun <T> get(path: String, token: String, parse: (String) -> T): T =
         withContext(Dispatchers.IO) {
             val body = http.newCall(request(path, token).build()).awaitBody()
@@ -355,6 +409,9 @@ class GitHubApi(private val http: OkHttpClient = OkHttpClient()) {
     /** Android's getString() turns a JSON null into the text "null", so check first. */
     private fun JSONObject.stringOrNull(name: String): String? =
         if (isNull(name)) null else getString(name)
+
+    private fun JSONObject.requiredString(name: String): String =
+        stringOrNull(name) ?: throw JSONException("Missing $name")
 
     /** OkHttp may resend other bodies when the connection drops, which could start a second run. */
     private class OneShotJson(json: JSONObject) : RequestBody() {
