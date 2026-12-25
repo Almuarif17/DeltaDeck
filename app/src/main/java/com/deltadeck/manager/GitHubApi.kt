@@ -46,6 +46,10 @@ data class GitHubRelease(
     val publishedAt: String?,
     val assetNames: List<String>,
     val assets: List<GitHubReleaseAsset> = emptyList(),
+    /** The releases/latest ID used by the notes PATCH. */
+    val id: Long = 0L,
+    /** Plain release notes; null and missing bodies are both empty. */
+    val body: String = "",
 )
 
 data class GitHubRun(
@@ -79,8 +83,8 @@ data class GitHubWorkflow(
 class GitHubApiException(val statusCode: Int) : Exception("GitHub answered HTTP $statusCode")
 
 /**
- * GitHub REST calls; [triggerWorkflow] and [createTagRef] are the only ones that change anything.
- * They stop when the calling coroutine is cancelled.
+ * GitHub REST calls; [triggerWorkflow], [createTagRef], and [updateReleaseNotes] are the only
+ * ones that change anything. They stop when the calling coroutine is cancelled.
  * Never log anything from this class: every request carries the token.
  */
 class GitHubApi(private val http: OkHttpClient = OkHttpClient()) {
@@ -132,10 +136,39 @@ class GitHubApi(private val http: OkHttpClient = OkHttpClient()) {
                     publishedAt = json.stringOrNull("published_at"),
                     assetNames = assets.map { it.name },
                     assets = assets,
+                    id = json.optLong("id"),
+                    body = json.stringOrNull("body").orEmpty(),
                 )
             }
         } catch (e: GitHubApiException) {
             if (e.statusCode == 404) null else throw e
+        }
+
+    /**
+     * The latest manifest code and optional update.json savings for the detail screen. Failures
+     * leave both values empty; a rejected login is still important and is rethrown for the
+     * existing global handling. The manifest is fetched once for both values.
+     */
+    suspend fun manifestDataOrNull(token: String, release: GitHubRelease): ReleaseManifestData? =
+        try {
+            readManifest(token, release) { body, assetName ->
+                ReleaseManifestData(
+                    versionCode = runCatching {
+                        parseManifestVersionCode(body, assetName)
+                    }.getOrNull(),
+                    savings = if (assetName == "update.json") {
+                        runCatching { parseReleaseSavings(body) }.getOrNull()
+                    } else {
+                        null
+                    },
+                )
+            }
+        } catch (e: GitHubApiException) {
+            if (e.statusCode == 401) throw e else null
+        } catch (_: IOException) {
+            null
+        } catch (_: IllegalArgumentException) {
+            null
         }
 
     /**
@@ -159,13 +192,23 @@ class GitHubApi(private val http: OkHttpClient = OkHttpClient()) {
         return readManifestCode(token, release)
     }
 
-    private suspend fun readManifestCode(token: String, release: GitHubRelease): Long {
+    private suspend fun readManifestCode(token: String, release: GitHubRelease): Long =
+        readManifest(token, release) { body, assetName ->
+            parseManifestVersionCode(body, assetName)
+        }
+
+    /** Reads the same update.json/release.json asset used by the version-code flow. */
+    private suspend fun <T> readManifest(
+        token: String,
+        release: GitHubRelease,
+        parse: (body: String, assetName: String) -> T,
+    ): T {
         val asset = release.assets.firstOrNull { it.name == "update.json" }
             ?: release.assets.firstOrNull { it.name == "release.json" }
             ?: throw IOException("No version manifest")
         val url = asset.browserDownloadUrl ?: throw IOException("Manifest has no download URL")
         return try {
-            get(url, token) { body -> parseManifestVersionCode(body, asset.name) }
+            get(url, token) { body -> parse(body, asset.name) }
         } catch (e: GitHubApiException) {
             if (e.statusCode == 401) throw e
             throw IOException("Manifest could not be read")
@@ -199,6 +242,20 @@ class GitHubApi(private val http: OkHttpClient = OkHttpClient()) {
             .post(OneShotJson(body))
             .build()
         http.newCall(request).awaitBody()
+    }
+
+    /** Updates only the notes field of the release identified by releases/latest. */
+    suspend fun updateReleaseNotes(
+        token: String,
+        fullName: String,
+        releaseId: Long,
+        notes: String,
+    ) {
+        val body = JSONObject().put("body", notes)
+        val request = request("/repos/$fullName/releases/$releaseId", token)
+            .patch(OneShotJson(body))
+            .build()
+        http.newCall(request).awaitBody(expectedStatus = 200)
     }
 
     /** The 20 newest workflow runs. */
@@ -386,25 +443,30 @@ class GitHubApi(private val http: OkHttpClient = OkHttpClient()) {
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28")
 
-    private suspend fun Call.awaitBody(): String = suspendCancellableCoroutine { continuation ->
-        continuation.invokeOnCancellation { cancel() }
-        enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) {
-                continuation.resumeWithException(e)
-            }
+    private suspend fun Call.awaitBody(expectedStatus: Int? = null): String =
+        suspendCancellableCoroutine { continuation ->
+            continuation.invokeOnCancellation { cancel() }
+            enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    continuation.resumeWithException(e)
+                }
 
-            override fun onResponse(call: Call, response: Response) {
-                continuation.resumeWith(
-                    runCatching {
-                        response.use {
-                            if (!it.isSuccessful) throw GitHubApiException(it.code)
-                            it.body?.string().orEmpty()
-                        }
-                    },
-                )
-            }
-        })
-    }
+                override fun onResponse(call: Call, response: Response) {
+                    continuation.resumeWith(
+                        runCatching {
+                            response.use {
+                                if (expectedStatus != null) {
+                                    if (it.code != expectedStatus) throw GitHubApiException(it.code)
+                                } else if (!it.isSuccessful) {
+                                    throw GitHubApiException(it.code)
+                                }
+                                it.body?.string().orEmpty()
+                            }
+                        },
+                    )
+                }
+            })
+        }
 
     /** Android's getString() turns a JSON null into the text "null", so check first. */
     private fun JSONObject.stringOrNull(name: String): String? =

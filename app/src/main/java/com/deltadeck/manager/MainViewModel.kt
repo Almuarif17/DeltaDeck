@@ -1,6 +1,9 @@
 package com.deltadeck.manager
 
 import android.app.Application
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -9,6 +12,7 @@ import androidx.lifecycle.viewModelScope
 import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 private const val NO_ANSWER = "Couldn't get an answer from GitHub. Press Refresh to try again."
@@ -18,6 +22,9 @@ private const val RELEASE_TAG_NO_ANSWER =
     "No answer from GitHub. Check the repo's tags before you try again."
 private const val RELEASE_MANIFEST_ERROR =
     "Could not read the latest version code. Tag not created."
+private const val RELEASE_NOTES_UPDATED = "Release notes updated"
+private const val RELEASE_NOTES_NO_ANSWER =
+    "No answer from GitHub. Check the release before you try again."
 
 enum class Screen { LOADING, SETUP, LOGIN, LOGGED_IN }
 
@@ -40,6 +47,9 @@ data class UiState(
     /** The tapped run; the repository detail remains loaded underneath it. */
     val openRun: GitHubRun? = null,
     val runDetail: RunDetailState = RunDetailState.Idle,
+    val releaseNotes: ReleaseNotesState = ReleaseNotesState(),
+    /** The asset whose exact download URL was just copied; cleared after a short delay. */
+    val copiedAssetName: String? = null,
 )
 
 sealed interface AccountState {
@@ -61,6 +71,8 @@ sealed interface DetailState {
         val workflows: List<GitHubWorkflow>?,
         /** Latest manifest code used only to prefill the create-tag form. */
         val manifestCode: Long? = null,
+        /** Null when update.json is missing, unreadable, or has no usable sizes. */
+        val releaseSavings: ReleaseSavings? = null,
     ) : DetailState
 }
 
@@ -180,29 +192,39 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun openRepo(repo: GitHubRepo) {
         runGeneration++
         runJob?.cancel()
-        ui = ui.copy(openRepo = repo, openRun = null, runDetail = RunDetailState.Idle)
+        ui = ui.copy(
+            openRepo = repo,
+            openRun = null,
+            runDetail = RunDetailState.Idle,
+            releaseNotes = ReleaseNotesState(),
+            copiedAssetName = null,
+        )
         refreshDetail()
     }
 
     /** Loads everything the detail screen shows about the open repository. */
     fun refreshDetail() {
         val repo = ui.openRepo ?: return
+        if (ui.releaseNotes.sending) return
         detailJob?.cancel()
         ui = ui.copy(
             detail = DetailState.Loading,
             trigger = if (ui.trigger == TriggerState.Sending) ui.trigger else TriggerState.Idle,
             releaseTag = if (ui.releaseTag.sending) ui.releaseTag else ReleaseTagState(),
+            releaseNotes = ReleaseNotesState(),
+            copiedAssetName = null,
         )
         detailJob = viewModelScope.launch {
             val detail = withToken<DetailState>(DetailState::Failed) { token ->
                 val release = api.latestRelease(token, repo.fullName)
-                val manifestCode = release?.let { api.manifestCodeOrNull(token, it) }
+                val manifest = release?.let { api.manifestDataOrNull(token, it) }
                 DetailState.Loaded(
                     release = release,
                     runs = api.recentRuns(token, repo.fullName),
                     secretNames = api.secretNames(token, repo.fullName),
                     workflows = api.workflows(token, repo.fullName),
-                    manifestCode = manifestCode,
+                    manifestCode = manifest?.versionCode,
+                    releaseSavings = manifest?.savings,
                 )
             }
             val loaded = detail as? DetailState.Loaded
@@ -222,6 +244,111 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             ui = ui.copy(detail = detail, releaseTag = releaseTag)
         }
+    }
+
+    /** Copies the asset's exact browser_download_url; it never opens the URL. */
+    fun copyReleaseAsset(asset: GitHubReleaseAsset) {
+        val url = asset.browserDownloadUrl ?: return
+        val clipboard = application.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            ?: return
+        clipboard.setPrimaryClip(ClipData.newPlainText(asset.name, url))
+        val name = asset.name
+        ui = ui.copy(copiedAssetName = name)
+        viewModelScope.launch {
+            delay(2_000)
+            if (ui.copiedAssetName == name) ui = ui.copy(copiedAssetName = null)
+        }
+    }
+
+    /** Opens the editor with the current body, including an empty body when there is none. */
+    fun askToEditNotes() {
+        val release = (ui.detail as? DetailState.Loaded)?.release ?: return
+        if (ui.releaseNotes.sending) return
+        ui = ui.copy(
+            releaseNotes = ui.releaseNotes.copy(
+                dialogOpen = true,
+                draft = release.body,
+                message = null,
+                failed = false,
+            ),
+        )
+    }
+
+    /** Cancel, outside dismissal, and Back only close the editor; they send nothing. */
+    fun cancelEditNotes() {
+        if (!ui.releaseNotes.sending) {
+            ui = ui.copy(releaseNotes = ui.releaseNotes.copy(dialogOpen = false, draft = ""))
+        }
+    }
+
+    fun updateReleaseNotes(value: String) {
+        if (!ui.releaseNotes.sending) {
+            ui = ui.copy(releaseNotes = ui.releaseNotes.copy(draft = value))
+        }
+    }
+
+    /** Sends one PATCH; a second Save is ignored while the first request is running. */
+    fun saveReleaseNotes() {
+        val repo = ui.openRepo ?: return
+        val loaded = ui.detail as? DetailState.Loaded ?: return
+        val release = loaded.release ?: return
+        val state = ui.releaseNotes
+        if (state.sending || !state.dialogOpen) return
+        val notes = state.draft
+        ui = ui.copy(releaseNotes = state.copy(sending = true, message = null, failed = false))
+        // Keep the editor and its buttons disabled until GitHub answers; never retry automatically.
+        viewModelScope.launch {
+            val result = withToken<ReleaseNotesResult?>(
+                failed = { message ->
+                    // Keep the same global rejected-login handling as the other writes.
+                    ui = ui.copy(detail = DetailState.Failed(message), releaseNotes = ReleaseNotesState())
+                    null
+                },
+            ) { token -> updateNotes(token, repo, release.id, notes) }
+            if (result != null && ui.openRepo?.fullName == repo.fullName) {
+                val current = ui.detail as? DetailState.Loaded
+                val currentRelease = current?.release
+                val updatedDetail = if (current != null && currentRelease != null &&
+                    currentRelease.id == release.id
+                ) {
+                    current.copy(
+                        release = if (result.failed) currentRelease else currentRelease.copy(body = notes),
+                    )
+                } else {
+                    current
+                }
+                val hideBody = result.hideBody ?: ui.releaseNotes.hideBody
+                ui = ui.copy(
+                    detail = updatedDetail ?: ui.detail,
+                    releaseNotes = ReleaseNotesState(
+                        message = result.message,
+                        failed = result.failed,
+                        hideBody = hideBody,
+                    ),
+                )
+            }
+        }
+    }
+
+    private suspend fun updateNotes(
+        token: String,
+        repo: GitHubRepo,
+        releaseId: Long,
+        notes: String,
+    ): ReleaseNotesResult = try {
+        api.updateReleaseNotes(token, repo.fullName, releaseId, notes)
+        ReleaseNotesResult(RELEASE_NOTES_UPDATED, failed = false, hideBody = false)
+    } catch (e: GitHubApiException) {
+        if (e.statusCode == 401) throw e
+        ReleaseNotesResult(
+            "Could not update notes (HTTP ${e.statusCode})",
+            failed = true,
+            hideBody = true,
+        )
+    } catch (_: IOException) {
+        ReleaseNotesResult(RELEASE_NOTES_NO_ANSWER, failed = true)
+    } catch (_: IllegalArgumentException) {
+        ReleaseNotesResult(RELEASE_NOTES_NO_ANSWER, failed = true)
     }
 
     /** Opens only the run detail; the repository detail stays loaded for Back. */
@@ -465,6 +592,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     /** Back to the list, which is still loaded. */
     fun closeRepo() {
+        if (ui.releaseNotes.sending) return
+        if (ui.releaseNotes.dialogOpen) {
+            cancelEditNotes()
+            return
+        }
         if (ui.releaseTag.dialogOpen && !ui.releaseTag.sending) {
             cancelCreateTag()
             return
@@ -472,7 +604,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         detailJob?.cancel()
         runGeneration++
         runJob?.cancel()
-        ui = ui.copy(openRepo = null, openRun = null, runDetail = RunDetailState.Idle)
+        ui = ui.copy(
+            openRepo = null,
+            openRun = null,
+            runDetail = RunDetailState.Idle,
+            releaseNotes = ReleaseNotesState(),
+            copiedAssetName = null,
+        )
     }
 
     /** Stops polling and loading, and deletes the saved token. */

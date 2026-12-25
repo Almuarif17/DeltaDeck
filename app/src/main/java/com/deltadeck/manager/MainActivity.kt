@@ -111,6 +111,13 @@ private fun App(viewModel: MainViewModel, openPage: (String) -> Unit) {
             onRefresh = viewModel::refreshDetail,
             onOpenRun = viewModel::openRun,
             scrollState = repoScrollState,
+            releaseNotes = ui.releaseNotes,
+            copiedAssetName = ui.copiedAssetName,
+            onCopyAsset = viewModel::copyReleaseAsset,
+            onEditNotes = viewModel::askToEditNotes,
+            onCancelEditNotes = viewModel::cancelEditNotes,
+            onSaveNotes = viewModel::saveReleaseNotes,
+            onNotesChange = viewModel::updateReleaseNotes,
         )
         return
     }
@@ -242,6 +249,13 @@ private fun DetailScreen(
     onRefresh: () -> Unit,
     onOpenRun: (GitHubRun) -> Unit = {},
     scrollState: ScrollState,
+    releaseNotes: ReleaseNotesState = ReleaseNotesState(),
+    copiedAssetName: String? = null,
+    onCopyAsset: (GitHubReleaseAsset) -> Unit = {},
+    onEditNotes: () -> Unit = {},
+    onCancelEditNotes: () -> Unit = {},
+    onSaveNotes: () -> Unit = {},
+    onNotesChange: (String) -> Unit = {},
 ) {
     // The phone's own back gesture also returns to the list instead of closing the app.
     BackHandler(onBack = onBack)
@@ -262,6 +276,14 @@ private fun DetailScreen(
             onConfirm = onConfirmCreateTag,
         )
     }
+    if (releaseNotes.dialogOpen) {
+        ReleaseNotesDialog(
+            state = releaseNotes,
+            onCancel = onCancelEditNotes,
+            onSave = onSaveNotes,
+            onValueChange = onNotesChange,
+        )
+    }
     Scaffold { innerPadding ->
         Column(modifier = Modifier.padding(innerPadding).padding(horizontal = 24.dp)) {
             // Above the scrolling part, so Back stays visible however long the content is.
@@ -269,8 +291,12 @@ private fun DetailScreen(
                 modifier = Modifier.padding(vertical = 12.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                OutlinedButton(onClick = onBack) { Text(text = "Back") }
-                Button(onClick = onRefresh) { Text(text = "Refresh") }
+                OutlinedButton(onClick = onBack, enabled = !releaseNotes.sending) {
+                    Text(text = "Back")
+                }
+                Button(onClick = onRefresh, enabled = !releaseNotes.sending) {
+                    Text(text = "Refresh")
+                }
             }
             Column(
                 modifier = Modifier
@@ -285,7 +311,18 @@ private fun DetailScreen(
                     is DetailState.Failed -> Text(text = detail.message, color = MaterialTheme.colorScheme.error)
                     is DetailState.Loaded -> {
                         Text(text = "Latest release", style = MaterialTheme.typography.titleMedium)
-                        if (detail.release == null) Text(text = "No releases yet") else ReleaseInfo(detail.release)
+                        if (detail.release == null) {
+                            Text(text = "No releases yet")
+                        } else {
+                            ReleaseInfo(
+                                release = detail.release,
+                                savings = detail.releaseSavings,
+                                notes = releaseNotes,
+                                copiedAssetName = copiedAssetName,
+                                onCopyAsset = onCopyAsset,
+                                onEditNotes = onEditNotes,
+                            )
+                        }
                         Text(text = "Recent runs", style = MaterialTheme.typography.titleMedium)
                         if (detail.runs.isEmpty()) Text(text = "No workflow runs yet")
                         detail.runs.forEach { run -> RunRow(run, onClick = { onOpenRun(run) }) }
@@ -311,17 +348,59 @@ private fun DetailScreen(
 }
 
 @Composable
-private fun ReleaseInfo(release: GitHubRelease) {
+private fun ReleaseInfo(
+    release: GitHubRelease,
+    savings: ReleaseSavings?,
+    notes: ReleaseNotesState,
+    copiedAssetName: String?,
+    onCopyAsset: (GitHubReleaseAsset) -> Unit,
+    onEditNotes: () -> Unit,
+) {
     val title = if (release.name == release.tag) release.tag else "${release.name} (${release.tag})"
+    val assets = if (release.assets.isNotEmpty()) {
+        release.assets
+    } else {
+        release.assetNames.map { GitHubReleaseAsset(name = it, browserDownloadUrl = null) }
+    }
     Column {
         Text(text = title)
         release.publishedAt?.let {
             Text(text = "Published ${it.take(10)}", style = MaterialTheme.typography.bodyMedium)
         }
-        if (release.assetNames.isEmpty()) {
+        if (assets.isEmpty()) {
             Text(text = "No files attached", style = MaterialTheme.typography.bodyMedium)
         }
-        release.assetNames.forEach { Text(text = it, style = MaterialTheme.typography.bodyMedium) }
+        assets.forEach { asset ->
+            Column {
+                Text(
+                    text = asset.name,
+                    modifier = if (asset.browserDownloadUrl == null) {
+                        Modifier
+                    } else {
+                        Modifier.clickable { onCopyAsset(asset) }
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                if (copiedAssetName == asset.name) {
+                    Text(text = "Copied ${asset.name}", style = MaterialTheme.typography.bodyMedium)
+                }
+            }
+        }
+        savings?.let {
+            Text(text = formatSavingsLine(it), style = MaterialTheme.typography.bodyMedium)
+        }
+        if (!notes.hideBody && release.body.isNotEmpty()) {
+            Text(text = release.body)
+        }
+        notes.message?.let { message ->
+            Text(
+                text = message,
+                color = if (notes.failed) MaterialTheme.colorScheme.error else Color.Unspecified,
+            )
+        }
+        OutlinedButton(onClick = onEditNotes, enabled = !notes.sending) {
+            Text(text = "Edit notes")
+        }
     }
 }
 
@@ -569,6 +648,38 @@ private fun ReleaseTagSection(
             )
         }
     }
+}
+
+@Composable
+private fun ReleaseNotesDialog(
+    state: ReleaseNotesState,
+    onCancel: () -> Unit,
+    onSave: () -> Unit,
+    onValueChange: (String) -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onCancel,
+        confirmButton = {
+            TextButton(onClick = onSave, enabled = !state.sending) {
+                Text(text = "Save")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onCancel, enabled = !state.sending) {
+                Text(text = "Cancel")
+            }
+        },
+        title = { Text(text = "Edit release notes") },
+        text = {
+            OutlinedTextField(
+                value = state.draft,
+                onValueChange = onValueChange,
+                modifier = Modifier.fillMaxWidth(),
+                enabled = !state.sending,
+                singleLine = false,
+            )
+        },
+    )
 }
 
 @Composable
