@@ -87,10 +87,16 @@ private fun App(viewModel: MainViewModel, openPage: (String) -> Unit) {
             repo = ui.openRepo,
             detail = ui.detail,
             trigger = ui.trigger,
+            releaseTag = ui.releaseTag,
             onTrigger = viewModel::askToTrigger,
             onCancelTrigger = viewModel::cancelTrigger,
             onConfirmTrigger = viewModel::confirmTrigger,
             onValueChangeTrigger = viewModel::updateTriggerValue,
+            onCreateTag = viewModel::askToCreateTag,
+            onCancelCreateTag = viewModel::cancelCreateTag,
+            onConfirmCreateTag = viewModel::confirmCreateTag,
+            onTagChange = viewModel::updateReleaseTag,
+            onVersionCodeChange = viewModel::updateVersionCode,
             onBack = viewModel::closeRepo,
             onRefresh = viewModel::refreshDetail,
         )
@@ -210,10 +216,16 @@ private fun DetailScreen(
     repo: GitHubRepo,
     detail: DetailState,
     trigger: TriggerState,
+    releaseTag: ReleaseTagState,
     onTrigger: (GitHubWorkflow) -> Unit,
     onCancelTrigger: () -> Unit,
     onConfirmTrigger: () -> Unit,
     onValueChangeTrigger: (String, String) -> Unit,
+    onCreateTag: () -> Unit,
+    onCancelCreateTag: () -> Unit,
+    onConfirmCreateTag: () -> Unit,
+    onTagChange: (String) -> Unit,
+    onVersionCodeChange: (String) -> Unit,
     onBack: () -> Unit,
     onRefresh: () -> Unit,
 ) {
@@ -226,6 +238,14 @@ private fun DetailScreen(
             onCancel = onCancelTrigger,
             onConfirm = onConfirmTrigger,
             onValueChange = onValueChangeTrigger,
+        )
+    }
+    if (releaseTag.dialogOpen) {
+        ReleaseTagDialog(
+            state = releaseTag,
+            repo = repo,
+            onCancel = onCancelCreateTag,
+            onConfirm = onConfirmCreateTag,
         )
     }
     Scaffold { innerPadding ->
@@ -263,6 +283,12 @@ private fun DetailScreen(
                             detail.workflows.isEmpty() -> Text(text = "No workflows found")
                             else -> detail.workflows.forEach { WorkflowRow(it, trigger, onTrigger = { onTrigger(it) }) }
                         }
+                        ReleaseTagSection(
+                            state = releaseTag,
+                            onTagChange = onTagChange,
+                            onVersionCodeChange = onVersionCodeChange,
+                            onCreateTag = onCreateTag,
+                        )
                     }
                 }
             }
@@ -423,4 +449,80 @@ private fun TriggerInputField(
             singleLine = true,
         )
     }
+}
+
+@Composable
+private fun ReleaseTagSection(
+    state: ReleaseTagState,
+    onTagChange: (String) -> Unit,
+    onVersionCodeChange: (String) -> Unit,
+    onCreateTag: () -> Unit,
+) {
+    Column {
+        Text(text = "Create release tag", style = MaterialTheme.typography.titleMedium)
+        OutlinedTextField(
+            value = state.form.tag,
+            onValueChange = onTagChange,
+            modifier = Modifier.fillMaxWidth(),
+            label = { Text(text = "Tag") },
+            enabled = !state.sending,
+            singleLine = true,
+        )
+        OutlinedTextField(
+            value = state.form.versionCode,
+            onValueChange = onVersionCodeChange,
+            modifier = Modifier.fillMaxWidth(),
+            label = { Text(text = "Version code") },
+            enabled = !state.sending,
+            singleLine = true,
+        )
+        Button(onClick = onCreateTag, enabled = !state.sending) {
+            Text(text = "Create tag")
+        }
+        state.message?.let { message ->
+            Text(
+                text = message,
+                color = if (state.failed) MaterialTheme.colorScheme.error else Color.Unspecified,
+            )
+        }
+    }
+}
+
+@Composable
+private fun ReleaseTagDialog(
+    state: ReleaseTagState,
+    repo: GitHubRepo,
+    onCancel: () -> Unit,
+    onConfirm: () -> Unit,
+) {
+    val form = state.form
+    val latestPublished = when {
+        form.latestTag == null -> "No published release yet"
+        form.latestCode != null -> "${form.latestTag} + ${form.latestCode}"
+        else -> "${form.latestTag} + version code unavailable"
+    }
+    AlertDialog(
+        onDismissRequest = onCancel,
+        confirmButton = {
+            TextButton(onClick = onConfirm, enabled = !state.sending) {
+                Text(text = "Create tag")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onCancel, enabled = !state.sending) {
+                Text(text = "Cancel")
+            }
+        },
+        title = { Text(text = "Create release tag?") },
+        text = {
+            Text(
+                text = "Repository: ${repo.fullName}\n" +
+                    "Tag: ${form.tag}\n" +
+                    "Version code: ${form.versionCode}\n" +
+                    "Latest published: $latestPublished\n" +
+                    "Target branch: ${repo.defaultBranch}\n" +
+                    "Creating a tag can start release workflows on GitHub.",
+            )
+        },
+    )
 }
