@@ -34,12 +34,18 @@ data class GitHubRepo(
     val updatedAt: String?,
 )
 
+data class GitHubReleaseAsset(
+    val name: String,
+    val browserDownloadUrl: String?,
+)
+
 data class GitHubRelease(
     val tag: String,
     /** The tag again when the release has no name of its own. */
     val name: String,
     val publishedAt: String?,
     val assetNames: List<String>,
+    val assets: List<GitHubReleaseAsset> = emptyList(),
 )
 
 data class GitHubRun(
@@ -69,7 +75,7 @@ data class GitHubWorkflow(
 class GitHubApiException(val statusCode: Int) : Exception("GitHub answered HTTP $statusCode")
 
 /**
- * GitHub REST calls; [triggerWorkflow] is the only one that changes anything.
+ * GitHub REST calls; [triggerWorkflow] and [createTagRef] are the only ones that change anything.
  * They stop when the calling coroutine is cancelled.
  * Never log anything from this class: every request carries the token.
  */
@@ -102,17 +108,94 @@ class GitHubApi(private val http: OkHttpClient = OkHttpClient()) {
             get("/repos/$fullName/releases/latest", token) { body ->
                 val json = JSONObject(body)
                 val tag = json.getString("tag_name")
-                val assets = json.getJSONArray("assets")
+                val assetArray = runCatching { json.getJSONArray("assets") }.getOrNull()
+                val assets = assetArray?.let { array ->
+                    (0 until array.length()).mapNotNull { index ->
+                        runCatching {
+                            val asset = array.getJSONObject(index)
+                            GitHubReleaseAsset(
+                                name = asset.getString("name"),
+                                browserDownloadUrl = runCatching {
+                                    asset.stringOrNull("browser_download_url")
+                                }.getOrNull(),
+                            )
+                        }.getOrNull()
+                    }
+                }.orEmpty()
                 GitHubRelease(
                     tag = tag,
                     name = json.stringOrNull("name")?.ifBlank { null } ?: tag,
                     publishedAt = json.stringOrNull("published_at"),
-                    assetNames = List(assets.length()) { assets.getJSONObject(it).getString("name") },
+                    assetNames = assets.map { it.name },
+                    assets = assets,
                 )
             }
         } catch (e: GitHubApiException) {
             if (e.statusCode == 404) null else throw e
         }
+
+    /**
+     * The latest manifest code for form prefill. Failures leave the field empty; a rejected login
+     * is still important and is rethrown for the existing global handling.
+     */
+    suspend fun manifestCodeOrNull(token: String, release: GitHubRelease): Long? =
+        try {
+            readManifestCode(token, release)
+        } catch (e: GitHubApiException) {
+            if (e.statusCode == 401) throw e else null
+        } catch (_: IOException) {
+            null
+        } catch (_: IllegalArgumentException) {
+            null
+        }
+
+    /** Null means no published release. Any other manifest failure is an IOException for the guard. */
+    suspend fun readLatestManifestCode(token: String, fullName: String): Long? {
+        val release = latestRelease(token, fullName) ?: return null
+        return readManifestCode(token, release)
+    }
+
+    private suspend fun readManifestCode(token: String, release: GitHubRelease): Long {
+        val asset = release.assets.firstOrNull { it.name == "update.json" }
+            ?: release.assets.firstOrNull { it.name == "release.json" }
+            ?: throw IOException("No version manifest")
+        val url = asset.browserDownloadUrl ?: throw IOException("Manifest has no download URL")
+        return try {
+            get(url, token) { body -> parseManifestVersionCode(body, asset.name) }
+        } catch (e: GitHubApiException) {
+            if (e.statusCode == 401) throw e
+            throw IOException("Manifest could not be read")
+        } catch (e: IOException) {
+            throw e
+        } catch (_: IllegalArgumentException) {
+            throw IOException("Manifest URL is invalid")
+        }
+    }
+
+    /** True when the tag already exists; 404 means that it is available. */
+    suspend fun tagExists(token: String, fullName: String, tag: String): Boolean =
+        try {
+            get("/repos/$fullName/git/ref/tags/$tag", token) { true }
+        } catch (e: GitHubApiException) {
+            if (e.statusCode == 404) false else throw e
+        }
+
+    /** The commit currently pointed to by the repository's default branch. */
+    suspend fun headSha(token: String, fullName: String, branch: String): String =
+        get("/repos/$fullName/git/ref/heads/$branch", token) { body ->
+            JSONObject(body).getJSONObject("object").getString("sha")
+        }
+
+    /** Creates a lightweight tag ref. The body is one-shot, like the workflow dispatch body. */
+    suspend fun createTagRef(token: String, fullName: String, tag: String, sha: String) {
+        val body = JSONObject()
+            .put("ref", "refs/tags/$tag")
+            .put("sha", sha)
+        val request = request("/repos/$fullName/git/refs", token)
+            .post(OneShotJson(body))
+            .build()
+        http.newCall(request).awaitBody()
+    }
 
     /** The 5 newest workflow runs. */
     suspend fun recentRuns(token: String, fullName: String): List<GitHubRun> =
@@ -243,7 +326,8 @@ class GitHubApi(private val http: OkHttpClient = OkHttpClient()) {
 
     private fun request(path: String, token: String): Request.Builder =
         Request.Builder()
-            .url(BASE_URL + path)
+            // Manifest assets use their browser_download_url; API paths use the API root.
+            .url(if (path.startsWith("https://") || path.startsWith("http://")) path else BASE_URL + path)
             .header("Authorization", "Bearer $token")
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28")

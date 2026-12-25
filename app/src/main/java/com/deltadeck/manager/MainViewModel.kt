@@ -14,6 +14,10 @@ import kotlinx.coroutines.launch
 private const val NO_ANSWER = "Couldn't get an answer from GitHub. Press Refresh to try again."
 private const val DISPATCH_NO_ANSWER =
     "No answer from GitHub. Check Recent runs before you trigger again."
+private const val RELEASE_TAG_NO_ANSWER =
+    "No answer from GitHub. Check the repo's tags before you try again."
+private const val RELEASE_MANIFEST_ERROR =
+    "Could not read the latest version code. Tag not created."
 
 enum class Screen { LOADING, SETUP, LOGIN, LOGGED_IN }
 
@@ -32,6 +36,7 @@ data class UiState(
     val detail: DetailState = DetailState.Loading,
     /** Kept outside [detail], so a refresh can't enable the buttons while a request is running. */
     val trigger: TriggerState = TriggerState.Idle,
+    val releaseTag: ReleaseTagState = ReleaseTagState(),
 )
 
 sealed interface AccountState {
@@ -51,6 +56,8 @@ sealed interface DetailState {
         val secretNames: Set<String>?,
         /** Null when this login isn't allowed to see them. */
         val workflows: List<GitHubWorkflow>?,
+        /** Latest manifest code used only to prefill the create-tag form. */
+        val manifestCode: Long? = null,
     ) : DetailState
 }
 
@@ -177,17 +184,36 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         ui = ui.copy(
             detail = DetailState.Loading,
             trigger = if (ui.trigger == TriggerState.Sending) ui.trigger else TriggerState.Idle,
+            releaseTag = if (ui.releaseTag.sending) ui.releaseTag else ReleaseTagState(),
         )
         detailJob = viewModelScope.launch {
             val detail = withToken<DetailState>(DetailState::Failed) { token ->
+                val release = api.latestRelease(token, repo.fullName)
+                val manifestCode = release?.let { api.manifestCodeOrNull(token, it) }
                 DetailState.Loaded(
-                    release = api.latestRelease(token, repo.fullName),
+                    release = release,
                     runs = api.recentRuns(token, repo.fullName),
                     secretNames = api.secretNames(token, repo.fullName),
                     workflows = api.workflows(token, repo.fullName),
+                    manifestCode = manifestCode,
                 )
             }
-            ui = ui.copy(detail = detail)
+            val loaded = detail as? DetailState.Loaded
+            val releaseTag = if (ui.releaseTag.sending) {
+                ui.releaseTag
+            } else if (loaded != null) {
+                ReleaseTagState(
+                    form = ReleaseTagForm(
+                        tag = nextReleaseTag(loaded.release?.tag),
+                        versionCode = nextVersionCode(loaded.manifestCode),
+                        latestTag = loaded.release?.tag,
+                        latestCode = loaded.manifestCode,
+                    ),
+                )
+            } else {
+                ui.releaseTag
+            }
+            ui = ui.copy(detail = detail, releaseTag = releaseTag)
         }
     }
 
@@ -245,8 +271,155 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             TriggerState.Finished(workflow.id, DISPATCH_NO_ANSWER, failed = true)
         }
 
+    /** Opens the confirmation only; no request is sent until [confirmCreateTag]. */
+    fun askToCreateTag() {
+        if (!ui.releaseTag.sending) {
+            ui = ui.copy(
+                releaseTag = ui.releaseTag.copy(dialogOpen = true, message = null, failed = false),
+            )
+        }
+    }
+
+    fun cancelCreateTag() {
+        if (!ui.releaseTag.sending) {
+            ui = ui.copy(releaseTag = ui.releaseTag.copy(dialogOpen = false))
+        }
+    }
+
+    fun updateReleaseTag(value: String) {
+        if (!ui.releaseTag.sending) {
+            ui = ui.copy(
+                releaseTag = ui.releaseTag.copy(
+                    form = ui.releaseTag.form.copy(tag = value),
+                    message = null,
+                    failed = false,
+                ),
+            )
+        }
+    }
+
+    fun updateVersionCode(value: String) {
+        if (!ui.releaseTag.sending) {
+            ui = ui.copy(
+                releaseTag = ui.releaseTag.copy(
+                    form = ui.releaseTag.form.copy(versionCode = value),
+                    message = null,
+                    failed = false,
+                ),
+            )
+        }
+    }
+
+    /** Runs every guard before creating the ref. A 401 from a GET escapes for global login handling. */
+    fun confirmCreateTag() {
+        val repo = ui.openRepo ?: return
+        val state = ui.releaseTag
+        if (state.sending || !state.dialogOpen) return
+        val form = state.form
+        ui = ui.copy(
+            releaseTag = state.copy(dialogOpen = false, sending = true, message = null, failed = false),
+        )
+        // Back and Refresh do not cancel this request: GitHub may already have created the tag.
+        viewModelScope.launch {
+            val result = withToken<ReleaseTagResult?>(
+                failed = { message ->
+                    ui = ui.copy(
+                        detail = DetailState.Failed(message),
+                        releaseTag = ReleaseTagState(form = form),
+                    )
+                    null
+                },
+            ) { token -> createTag(token, repo, form) }
+            if (result != null) {
+                ui = ui.copy(
+                    releaseTag = ReleaseTagState(
+                        form = form,
+                        message = result.message,
+                        failed = result.failed,
+                    ),
+                )
+            }
+        }
+    }
+
+    private suspend fun createTag(
+        token: String,
+        repo: GitHubRepo,
+        form: ReleaseTagForm,
+    ): ReleaseTagResult {
+        // Keep these checks in the instruction's order, before any network request.
+        if (!isValidReleaseTag(form.tag)) {
+            return ReleaseTagResult("Tag must look like v1.2.3", failed = true)
+        }
+        val enteredCode = versionCodeOrNull(form.versionCode)
+            ?: return ReleaseTagResult("Enter a whole version code", failed = true)
+
+        val latestCode = try {
+            api.readLatestManifestCode(token, repo.fullName)
+        } catch (e: GitHubApiException) {
+            if (e.statusCode == 401) throw e
+            return releaseTagHttpError(e.statusCode)
+        } catch (_: IOException) {
+            return ReleaseTagResult(RELEASE_MANIFEST_ERROR, failed = true)
+        } catch (_: IllegalArgumentException) {
+            return ReleaseTagResult(RELEASE_MANIFEST_ERROR, failed = true)
+        }
+        if (latestCode != null && enteredCode <= latestCode) {
+            return ReleaseTagResult(
+                "Version code must be greater than the latest published code $latestCode.",
+                failed = true,
+            )
+        }
+
+        val tagExists = try {
+            api.tagExists(token, repo.fullName, form.tag)
+        } catch (e: GitHubApiException) {
+            if (e.statusCode == 401) throw e
+            return releaseTagHttpError(e.statusCode)
+        } catch (_: IOException) {
+            return ReleaseTagResult(RELEASE_TAG_NO_ANSWER, failed = true)
+        } catch (_: IllegalArgumentException) {
+            return ReleaseTagResult(RELEASE_TAG_NO_ANSWER, failed = true)
+        }
+        if (tagExists) {
+            return ReleaseTagResult("Tag ${form.tag} already exists", failed = true)
+        }
+
+        val sha = try {
+            api.headSha(token, repo.fullName, repo.defaultBranch)
+        } catch (e: GitHubApiException) {
+            if (e.statusCode == 401) throw e
+            return releaseTagHttpError(e.statusCode)
+        } catch (_: IOException) {
+            return ReleaseTagResult(RELEASE_TAG_NO_ANSWER, failed = true)
+        } catch (_: IllegalArgumentException) {
+            return ReleaseTagResult(RELEASE_TAG_NO_ANSWER, failed = true)
+        }
+
+        try {
+            api.createTagRef(token, repo.fullName, form.tag, sha)
+        } catch (e: GitHubApiException) {
+            return ReleaseTagResult("Could not create tag (HTTP ${e.statusCode})", failed = true)
+        } catch (_: IOException) {
+            return ReleaseTagResult(RELEASE_TAG_NO_ANSWER, failed = true)
+        } catch (_: IllegalArgumentException) {
+            return ReleaseTagResult(RELEASE_TAG_NO_ANSWER, failed = true)
+        }
+        return ReleaseTagResult("Created tag ${form.tag}", failed = false)
+    }
+
+    private fun releaseTagHttpError(statusCode: Int): ReleaseTagResult =
+        ReleaseTagResult(
+            "GitHub answered with error $statusCode. Press Refresh to try again.",
+            failed = true,
+        )
+
     /** Back to the list, which is still loaded. */
     fun closeRepo() {
+        if (ui.releaseTag.dialogOpen && !ui.releaseTag.sending) {
+            cancelCreateTag()
+            return
+        }
         detailJob?.cancel()
         ui = ui.copy(openRepo = null)
     }
