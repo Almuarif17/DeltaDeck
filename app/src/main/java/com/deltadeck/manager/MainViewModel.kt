@@ -183,7 +183,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         ui = ui.copy(account = AccountState.Loading)
         accountJob = viewModelScope.launch {
             val account = withToken<AccountState>(AccountState::Failed) { token ->
-                AccountState.Loaded(api.user(token), api.repos(token))
+                val user = api.user(token)
+                val repos = api.repos(token)
+                val fleet = api.fleetOrderOrNull(token, user.login)
+                AccountState.Loaded(user, orderReposByFleet(repos, fleet))
             }
             ui = ui.copy(account = account)
         }
