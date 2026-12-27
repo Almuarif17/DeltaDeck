@@ -110,6 +110,20 @@ class GitHubApi(private val http: OkHttpClient = OkHttpClient()) {
             }
         }
 
+    /** The curated order, or null when the optional fleet file cannot be used. */
+    suspend fun fleetOrderOrNull(token: String, login: String): List<String>? = try {
+        get("/repos/$login/DeltaDeck/contents/fleet.yml", token) { body ->
+            val content = JSONObject(body).getString("content").filterNot { it.isWhitespace() }
+            parseFleet(String(Base64.decode(content, Base64.DEFAULT)))
+        }
+    } catch (e: GitHubApiException) {
+        if (e.statusCode == 401) throw e else null
+    } catch (_: IOException) {
+        null
+    } catch (_: IllegalArgumentException) {
+        null
+    }
+
     /** Null when the repository has no published release. */
     suspend fun latestRelease(token: String, fullName: String): GitHubRelease? =
         try {
