@@ -34,6 +34,16 @@ data class SelfUpdateState(
     val busy: Boolean = false,
 )
 
+data class AppUpdateState(
+    val rows: List<AppUpdateRow> = emptyList(),
+    val status: String? = null,
+    val checking: Boolean = false,
+    val updatingPackage: String? = null,
+) {
+    val busy: Boolean
+        get() = checking || updatingPackage != null
+}
+
 data class UiState(
     val screen: Screen = Screen.LOADING,
     val clientId: String = "",
@@ -109,12 +119,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var detailJob: Job? = null
     private var runJob: Job? = null
     private var runGeneration = 0L
+    private var appUpdateJob: Job? = null
+    private var appUpdateGeneration = 0L
+    private var refreshAppUpdatesOnResume = false
 
     var ui by mutableStateOf(UiState())
         private set
 
     /** Independent of login state: the update manifest itself is public and unauthenticated. */
     var updateState by mutableStateOf(SelfUpdateState())
+        private set
+
+    /** Public index matching is independent of the saved GitHub login token. */
+    var appUpdateState by mutableStateOf(AppUpdateState())
         private set
 
     init {
@@ -194,7 +211,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     /** Starts one unauthenticated update check; the button stays busy until every step ends. */
     fun checkForUpdates() {
-        if (updateState.busy) return
+        if (updateState.busy || appUpdateState.busy) return
         updateState = updateState.copy(busy = true, status = Updater.TEXT_CHECKING)
         viewModelScope.launch {
             try {
@@ -207,6 +224,72 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 updateState = updateState.copy(status = Updater.TEXT_GENERIC_ERROR)
             } finally {
                 updateState = updateState.copy(busy = false)
+            }
+        }
+    }
+
+    /** Recomputes matching after the installer returns; this never starts an update by itself. */
+    fun onResume() {
+        if (!refreshAppUpdatesOnResume || appUpdateState.busy || updateState.busy) return
+        refreshAppUpdatesOnResume = false
+        checkAppUpdates()
+    }
+
+    /** Fetches the public index and lists only installed targets with a newer version code. */
+    fun checkAppUpdates() {
+        if (appUpdateState.busy || updateState.busy) return
+        val generation = ++appUpdateGeneration
+        appUpdateJob?.cancel()
+        appUpdateState = appUpdateState.copy(
+            checking = true,
+            status = Updater.TEXT_CHECKING_APPS,
+        )
+        appUpdateJob = viewModelScope.launch {
+            try {
+                val rows = updater.loadAppUpdates()
+                if (generation != appUpdateGeneration) return@launch
+                appUpdateState = appUpdateState.copy(
+                    rows = rows,
+                    checking = false,
+                    status = if (rows.isEmpty()) Updater.TEXT_ALL_APPS_UP_TO_DATE else null,
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                if (generation == appUpdateGeneration) {
+                    appUpdateState = appUpdateState.copy(
+                        rows = emptyList(),
+                        checking = false,
+                        status = Updater.TEXT_GENERIC_ERROR,
+                    )
+                }
+            }
+        }
+    }
+
+    /** Starts exactly one target update. The engine performs the permission check first. */
+    fun updateApp(row: AppUpdateRow) {
+        if (appUpdateState.busy || updateState.busy) return
+        refreshAppUpdatesOnResume = false
+        appUpdateState = appUpdateState.copy(
+            updatingPackage = row.entry.packageName,
+            status = null,
+        )
+        appUpdateJob = viewModelScope.launch {
+            try {
+                updater.updateApp(
+                    row = row,
+                    onStatus = { status ->
+                        appUpdateState = appUpdateState.copy(status = status)
+                    },
+                    onInstallerLaunch = { refreshAppUpdatesOnResume = true },
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                appUpdateState = appUpdateState.copy(status = Updater.TEXT_GENERIC_ERROR)
+            } finally {
+                appUpdateState = appUpdateState.copy(updatingPackage = null)
             }
         }
     }

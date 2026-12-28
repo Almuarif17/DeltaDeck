@@ -9,8 +9,11 @@ import java.io.File
 
 /** SHA-256 of the signing certificate DER for an installed package or APK archive. */
 object SignerCheck {
-    fun installedSignerSha256(context: Context): String? {
-        val info = context.packageManager.getPackageInfo(context.packageName, signingFlags())
+    fun installedSignerSha256(context: Context): String? =
+        installedSignerSha256(context, context.packageName)
+
+    fun installedSignerSha256(context: Context, packageName: String): String? {
+        val info = context.packageManager.getPackageInfo(packageName, signingFlags())
         return signerSha256(info)
     }
 

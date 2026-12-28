@@ -71,6 +71,11 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        viewModel.onResume()
+    }
+
     private fun openVerificationPage(uri: String) {
         try {
             startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(uri)))
@@ -135,6 +140,7 @@ private fun App(viewModel: MainViewModel, openPage: (String) -> Unit) {
             SelfUpdateSection(
                 state = viewModel.updateState,
                 onCheck = viewModel::checkForUpdates,
+                appUpdatesBusy = viewModel.appUpdateState.busy,
             )
             when (ui.screen) {
                 Screen.LOADING -> Text(text = "Loading...")
@@ -151,6 +157,10 @@ private fun App(viewModel: MainViewModel, openPage: (String) -> Unit) {
                     onOpenRepo = viewModel::openRepo,
                     onRefresh = viewModel::refreshAccount,
                     onLogout = viewModel::logout,
+                    appUpdates = viewModel.appUpdateState,
+                    selfUpdateBusy = viewModel.updateState.busy,
+                    onCheckAppUpdates = viewModel::checkAppUpdates,
+                    onUpdateApp = viewModel::updateApp,
                 )
             }
             ui.error?.let { Text(text = it, color = MaterialTheme.colorScheme.error) }
@@ -159,14 +169,18 @@ private fun App(viewModel: MainViewModel, openPage: (String) -> Unit) {
 }
 
 @Composable
-private fun SelfUpdateSection(state: SelfUpdateState, onCheck: () -> Unit) {
+private fun SelfUpdateSection(
+    state: SelfUpdateState,
+    onCheck: () -> Unit,
+    appUpdatesBusy: Boolean,
+) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text(text = state.currentVersion, style = MaterialTheme.typography.bodyMedium)
         Row(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Button(onClick = onCheck, enabled = !state.busy) {
+            Button(onClick = onCheck, enabled = !state.busy && !appUpdatesBusy) {
                 Text(text = "Check for updates")
             }
             if (state.busy) {
@@ -227,7 +241,18 @@ private fun LoggedInScreen(
     onOpenRepo: (GitHubRepo) -> Unit,
     onRefresh: () -> Unit,
     onLogout: () -> Unit,
+    appUpdates: AppUpdateState,
+    selfUpdateBusy: Boolean,
+    onCheckAppUpdates: () -> Unit,
+    onUpdateApp: (AppUpdateRow) -> Unit,
 ) {
+    // This is below SelfUpdateSection in App, including its status line.
+    AppUpdatesSection(
+        state = appUpdates,
+        selfUpdateBusy = selfUpdateBusy,
+        onCheck = onCheckAppUpdates,
+        onUpdate = onUpdateApp,
+    )
     // Something is shown here in every state, so the buttons don't jump during a refresh.
     when (account) {
         AccountState.Loading -> Text(text = "Loading...", style = MaterialTheme.typography.titleLarge)
@@ -244,6 +269,46 @@ private fun LoggedInScreen(
     if (account is AccountState.Loaded) {
         if (account.repos.isEmpty()) Text(text = "No repositories yet")
         account.repos.forEach { repo -> RepoRow(repo, onClick = { onOpenRepo(repo) }) }
+    }
+}
+
+@Composable
+private fun AppUpdatesSection(
+    state: AppUpdateState,
+    selfUpdateBusy: Boolean,
+    onCheck: () -> Unit,
+    onUpdate: (AppUpdateRow) -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(text = "App updates", style = MaterialTheme.typography.titleMedium)
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Button(
+                onClick = onCheck,
+                enabled = !state.busy && !selfUpdateBusy,
+            ) {
+                Text(text = "Check app updates")
+            }
+            if (state.busy) {
+                CircularProgressIndicator(modifier = Modifier.size(20.dp))
+            }
+        }
+        state.status?.let { status ->
+            Text(text = status, style = MaterialTheme.typography.bodyMedium)
+        }
+        state.rows.forEach { row ->
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(text = row.label, style = MaterialTheme.typography.bodyMedium)
+                Button(
+                    onClick = { onUpdate(row) },
+                    enabled = !state.busy && !selfUpdateBusy,
+                ) {
+                    Text(text = "Update")
+                }
+            }
+        }
     }
 }
 
