@@ -28,6 +28,12 @@ private const val RELEASE_NOTES_NO_ANSWER =
 
 enum class Screen { LOADING, SETUP, LOGIN, LOGGED_IN }
 
+data class SelfUpdateState(
+    val currentVersion: String = "Current version: unavailable",
+    val status: String? = null,
+    val busy: Boolean = false,
+)
+
 data class UiState(
     val screen: Screen = Screen.LOADING,
     val clientId: String = "",
@@ -97,6 +103,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val settings = SettingsStore(application)
     private val auth = GitHubAuth()
     private val api = GitHubApi()
+    private val updater = Updater(application)
     private var loginJob: Job? = null
     private var accountJob: Job? = null
     private var detailJob: Job? = null
@@ -106,7 +113,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     var ui by mutableStateOf(UiState())
         private set
 
+    /** Independent of login state: the update manifest itself is public and unauthenticated. */
+    var updateState by mutableStateOf(SelfUpdateState())
+        private set
+
     init {
+        updateState = updateState.copy(
+            currentVersion = runCatching { Updater.currentVersionLabel(application) }
+                .getOrDefault("Current version: unavailable"),
+        )
         viewModelScope.launch {
             ui = try {
                 val clientId = settings.clientId()
@@ -175,6 +190,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun changeClientId() {
         loginJob?.cancel()
         ui = UiState(Screen.SETUP, ui.clientId)
+    }
+
+    /** Starts one unauthenticated update check; the button stays busy until every step ends. */
+    fun checkForUpdates() {
+        if (updateState.busy) return
+        updateState = updateState.copy(busy = true, status = Updater.TEXT_CHECKING)
+        viewModelScope.launch {
+            try {
+                updater.checkAndUpdate { status ->
+                    updateState = updateState.copy(status = status)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                updateState = updateState.copy(status = Updater.TEXT_GENERIC_ERROR)
+            } finally {
+                updateState = updateState.copy(busy = false)
+            }
+        }
     }
 
     /** Loads the user and repositories. */

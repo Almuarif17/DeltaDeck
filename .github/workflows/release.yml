@@ -1,0 +1,72 @@
+# Native Kotlin app release: build signed APK, then publish deltas via delta-kit.
+# Dispatch-only: delta-publish creates the vX.Y.Z release tag itself.
+name: release
+on:
+  workflow_dispatch:
+    inputs:
+      version_name:
+        required: true
+        type: string
+        description: Version name WITHOUT leading v (e.g. 1.0.1)
+      version_code:
+        required: true
+        type: string
+        description: Version code, must increase every release (e.g. 42)
+permissions: { contents: write }
+jobs:
+  build:
+    outputs:
+      version_name: ${{ steps.version.outputs.version_name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Resolve version (strip leading v, fail-safe)
+        id: version
+        run: |
+          VN="${{ inputs.version_name }}"
+          echo "version_name=${VN#v}" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: "17" }
+      - uses: gradle/actions/setup-gradle@v3
+      - name: Decode keystore (from GitHub Secrets — never in git)
+        run: |
+          printf '%s' "$STORE_FILE_B64" | base64 -d > /tmp/deltadeck-release.jks
+          {
+            echo "STORE_FILE=/tmp/deltadeck-release.jks"
+            echo "STORE_PASSWORD=$STORE_PASSWORD"
+            echo "KEY_ALIAS=$KEY_ALIAS"
+            echo "KEY_PASSWORD=$KEY_PASSWORD"
+          } >> "$GITHUB_ENV"
+        env:
+          STORE_FILE_B64: ${{ secrets.STORE_FILE_B64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+      - name: Inject dispatch version into app version
+        env:
+          VN: ${{ steps.version.outputs.version_name }}
+          VC: ${{ inputs.version_code }}
+        run: |
+          sed -i "s/versionCode = [0-9][0-9]*/versionCode = $VC/" app/build.gradle.kts
+          sed -i "s/versionName = \"[^\"]*\"/versionName = \"$VN\"/" app/build.gradle.kts
+          grep -nE "versionCode|versionName" app/build.gradle.kts
+      - name: Build signed APK
+        run: ./gradlew :app:assembleRelease --no-daemon
+      - name: Upload APK artifact for publish job
+        uses: actions/upload-artifact@v4
+        with:
+          name: new-apk
+          path: app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error
+  publish:
+    needs: build
+    uses: Almuarif17/delta-kit/.github/workflows/delta-publish.yml@v3
+    with:
+      new_apk_path: app/build/outputs/apk/release/app-release.apk
+      apk_artifact: new-apk
+      package_name: ${{ vars.PACKAGE_NAME }}
+      version_name: ${{ needs.build.outputs.version_name }}
+      version_code: ${{ inputs.version_code }}
+      keep_bases: "3"
+    secrets: inherit
