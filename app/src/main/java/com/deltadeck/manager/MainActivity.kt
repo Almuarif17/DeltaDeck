@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -25,6 +26,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.MaterialTheme
@@ -130,6 +132,10 @@ private fun App(viewModel: MainViewModel, openPage: (String) -> Unit) {
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text(text = "DeltaDeck", style = MaterialTheme.typography.headlineMedium)
+            SelfUpdateSection(
+                state = viewModel.updateState,
+                onCheck = viewModel::checkForUpdates,
+            )
             when (ui.screen) {
                 Screen.LOADING -> Text(text = "Loading...")
                 Screen.SETUP -> SetupScreen(ui.clientId, onSave = viewModel::saveClientId)
@@ -148,6 +154,27 @@ private fun App(viewModel: MainViewModel, openPage: (String) -> Unit) {
                 )
             }
             ui.error?.let { Text(text = it, color = MaterialTheme.colorScheme.error) }
+        }
+    }
+}
+
+@Composable
+private fun SelfUpdateSection(state: SelfUpdateState, onCheck: () -> Unit) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(text = state.currentVersion, style = MaterialTheme.typography.bodyMedium)
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Button(onClick = onCheck, enabled = !state.busy) {
+                Text(text = "Check for updates")
+            }
+            if (state.busy) {
+                CircularProgressIndicator(modifier = Modifier.size(20.dp))
+            }
+        }
+        state.status?.let { status ->
+            Text(text = status, style = MaterialTheme.typography.bodyMedium)
         }
     }
 }

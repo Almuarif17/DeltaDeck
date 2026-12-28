@@ -4,6 +4,17 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+// CI exports these through GITHUB_ENV; local property overrides are also supported.
+// An absent STORE_FILE leaves release unsigned and does not affect debug builds.
+val signingStoreFile = System.getenv("STORE_FILE")
+    ?: providers.gradleProperty("STORE_FILE").orNull
+val signingStorePassword = System.getenv("STORE_PASSWORD")
+    ?: providers.gradleProperty("STORE_PASSWORD").orNull
+val signingKeyAlias = System.getenv("KEY_ALIAS")
+    ?: providers.gradleProperty("KEY_ALIAS").orNull
+val signingKeyPassword = System.getenv("KEY_PASSWORD")
+    ?: providers.gradleProperty("KEY_PASSWORD").orNull
+
 android {
     namespace = "com.deltadeck.manager"
     compileSdk = 35
@@ -14,6 +25,25 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "1.0.0"
+    }
+
+    signingConfigs {
+        create("release") {
+            if (signingStoreFile != null) {
+                storeFile = file(signingStoreFile)
+                storePassword = signingStorePassword
+                keyAlias = signingKeyAlias
+                keyPassword = signingKeyPassword
+            }
+        }
+    }
+
+    buildTypes {
+        getByName("release") {
+            if (signingStoreFile != null) {
+                signingConfig = signingConfigs.getByName("release")
+            }
+        }
     }
 
     buildFeatures {
