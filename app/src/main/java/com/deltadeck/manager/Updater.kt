@@ -6,8 +6,10 @@ import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.os.Build
 import androidx.core.content.FileProvider
+import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -210,72 +212,78 @@ class Updater(
         displayName: String? = null,
         ignoreBlankManifestSigner: Boolean = false,
     ): File {
-        val title = displayName?.let { "Update $it v${manifest.versionName}" }
-            ?: "Update v${manifest.versionName}"
-        onStatus(
-            "$title available: patch ${formatSize(patch.size)} " +
-                "instead of full ${formatSize(manifest.fullApk.size)}. Downloading patch..."
-        )
-        val patchBytes = try {
+        var rebuiltFile: File? = null
+        var patchFile: File? = null
+        var keepRebuilt = false
+        try {
+            val title = displayName?.let { "Update $it v${manifest.versionName}" }
+                ?: "Update v${manifest.versionName}"
+            onStatus(
+                "$title available: patch ${formatSize(patch.size)} " +
+                    "instead of full ${formatSize(manifest.fullApk.size)}. Downloading patch..."
+            )
+            val outputFile = updateFile()
+            rebuiltFile = outputFile
+            val directory = outputFile.parentFile ?: throw IOException("update directory missing")
+            val patchDownload = File.createTempFile("patch-", ".tmp", directory)
+            patchFile = patchDownload
             withContext(Dispatchers.IO) {
-                httpGetBytes(patch.url, Bspatch.MAX_PATCH_BYTES.toLong())
+                httpDownloadToFile(patch.url, patchDownload, Bspatch.MAX_PATCH_BYTES.toLong())
             }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            throw PatchStageException(e.message ?: e.javaClass.simpleName)
-        }
-        val patchVerified = try {
-            patchBytes.size <= Bspatch.MAX_PATCH_BYTES &&
-                patchBytes.size.toLong() == patch.size &&
-                Verifier.sha256Hex(patchBytes) == patch.sha256.lowercase()
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            false
-        }
-        if (!patchVerified) throw PatchStageException("patch verification failed")
+            val patchVerified = try {
+                withContext(Dispatchers.IO) {
+                    patchDownload.length() <= Bspatch.MAX_PATCH_BYTES.toLong() &&
+                        patchDownload.length() == patch.size &&
+                        Verifier.sha256Hex(patchDownload) == patch.sha256.lowercase()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                false
+            }
+            if (!patchVerified) throw PatchStageException("patch verification failed")
 
-        val oldBytes = try {
+            val oldFile = withContext(Dispatchers.IO) {
+                File(installedSourceDir(targetPackage))
+            }
+            onStatus(TEXT_REBUILDING)
             withContext(Dispatchers.IO) {
-                File(installedSourceDir(targetPackage)).readBytes()
+                Bspatch.apply(oldFile, patchDownload, outputFile)
             }
+            val rebuiltVerified = try {
+                withContext(Dispatchers.IO) {
+                    outputFile.length() <= Bspatch.MAX_OUTPUT_BYTES &&
+                        Verifier.sha256Hex(outputFile) == manifest.fullApk.sha256.lowercase()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                false
+            }
+            if (!rebuiltVerified) throw PatchStageException("rebuilt hash mismatch")
+            checkSigner(
+                file = outputFile,
+                manifest = manifest,
+                targetPackage = targetPackage,
+                requiredSigner = requiredSigner,
+                ignoreBlankManifestSigner = ignoreBlankManifestSigner,
+            )
+            keepRebuilt = true
+            return outputFile
         } catch (e: CancellationException) {
             throw e
+        } catch (e: SignerMismatchException) {
+            throw e
+        } catch (e: PatchStageException) {
+            throw e
+        } catch (e: OutOfMemoryError) {
+            throw PatchStageException(e.message ?: "out of memory")
         } catch (e: Exception) {
             throw PatchStageException(e.message ?: e.javaClass.simpleName)
+        } finally {
+            patchFile?.delete()
+            if (!keepRebuilt) rebuiltFile?.delete()
         }
-        onStatus(TEXT_REBUILDING)
-        val rebuilt: ByteArray = try {
-            withContext(Dispatchers.IO) { Bspatch.apply(oldBytes, patchBytes) }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            throw PatchStageException(e.message ?: e.javaClass.simpleName)
-        }
-        val rebuiltVerified = try {
-            rebuilt.size.toLong() <= Bspatch.MAX_OUTPUT_BYTES &&
-                Verifier.sha256Hex(rebuilt) == manifest.fullApk.sha256.lowercase()
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            false
-        }
-        if (!rebuiltVerified) throw PatchStageException("rebuilt hash mismatch")
-
-        // Output-write failures are not patch-download/apply failures; cross-app callers
-        // report them as generic errors instead of incorrectly downloading the full APK.
-        val outFile = withContext(Dispatchers.IO) {
-            updateFile().also { it.writeBytes(rebuilt) }
-        }
-        checkSigner(
-            file = outFile,
-            manifest = manifest,
-            targetPackage = targetPackage,
-            requiredSigner = requiredSigner,
-            ignoreBlankManifestSigner = ignoreBlankManifestSigner,
-        )
-        return outFile
     }
 
     private suspend fun fullStage(
@@ -286,26 +294,30 @@ class Updater(
         ignoreBlankManifestSigner: Boolean = false,
     ): File {
         onStatus(TEXT_DOWNLOADING_FULL)
-        val bytes = withContext(Dispatchers.IO) {
-            httpGetBytes(manifest.fullApk.url, Bspatch.MAX_OUTPUT_BYTES)
+        val outFile = updateFile()
+        var keepFile = false
+        try {
+            withContext(Dispatchers.IO) {
+                httpDownloadToFile(manifest.fullApk.url, outFile, Bspatch.MAX_OUTPUT_BYTES)
+            }
+            val verified = withContext(Dispatchers.IO) {
+                outFile.length() <= Bspatch.MAX_OUTPUT_BYTES &&
+                    outFile.length() == manifest.fullApk.size &&
+                    Verifier.sha256Hex(outFile) == manifest.fullApk.sha256.lowercase()
+            }
+            if (!verified) throw IOException("full download verification failed")
+            checkSigner(
+                file = outFile,
+                manifest = manifest,
+                targetPackage = targetPackage,
+                requiredSigner = requiredSigner,
+                ignoreBlankManifestSigner = ignoreBlankManifestSigner,
+            )
+            keepFile = true
+            return outFile
+        } finally {
+            if (!keepFile) outFile.delete()
         }
-        if (bytes.size.toLong() > Bspatch.MAX_OUTPUT_BYTES ||
-            bytes.size.toLong() != manifest.fullApk.size ||
-            Verifier.sha256Hex(bytes) != manifest.fullApk.sha256.lowercase()
-        ) {
-            throw IOException("full download verification failed")
-        }
-        val outFile = withContext(Dispatchers.IO) {
-            updateFile().also { it.writeBytes(bytes) }
-        }
-        checkSigner(
-            file = outFile,
-            manifest = manifest,
-            targetPackage = targetPackage,
-            requiredSigner = requiredSigner,
-            ignoreBlankManifestSigner = ignoreBlankManifestSigner,
-        )
-        return outFile
     }
 
     /** Any inability to establish either signer is a hard block; never install unverified bytes. */
@@ -363,13 +375,15 @@ class Updater(
         context.startActivity(intent)
     }
 
-    private fun updateFile(): File {
+    private fun updateDirectory(): File {
         val dir = File(context.cacheDir, "updates")
         if (!dir.exists() && !dir.mkdirs() && !dir.isDirectory) {
             throw IOException("could not create update directory")
         }
-        return File(dir, "update.apk")
+        return dir
     }
+
+    private fun updateFile(): File = File(updateDirectory(), "update.apk")
 
     private fun installedVersionName(): String {
         val info = context.packageManager.getPackageInfo(context.packageName, 0)
@@ -423,6 +437,43 @@ class Updater(
                 }
             }
             return output.toByteArray()
+        }
+    }
+
+    /** Streams an unauthenticated APK/patch download to [dest] with a hard byte cap. */
+    private fun httpDownloadToFile(url: String, dest: File, maxBytes: Long): Long {
+        // No Authorization header: this updater never uses the stored GitHub token.
+        val request = Request.Builder().url(url).get().build()
+        try {
+            client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) throw IOException("HTTP ${response.code}")
+                val body = response.body ?: throw IOException("empty response")
+                if (body.contentLength() == 0L) throw IOException("empty response")
+                if (body.contentLength() > maxBytes) {
+                    throw IOException("download exceeds size cap")
+                }
+                var total = 0L
+                body.byteStream().use { input ->
+                    BufferedOutputStream(FileOutputStream(dest)).use { output ->
+                        val buffer = ByteArray(64 * 1024)
+                        while (true) {
+                            val count = input.read(buffer)
+                            if (count < 0) break
+                            if (count == 0) continue
+                            if (count.toLong() > maxBytes - total) {
+                                throw IOException("download exceeds size cap")
+                            }
+                            total += count.toLong()
+                            output.write(buffer, 0, count)
+                        }
+                    }
+                }
+                if (total == 0L) throw IOException("empty response")
+                return total
+            }
+        } catch (e: Throwable) {
+            dest.delete()
+            throw e
         }
     }
 
