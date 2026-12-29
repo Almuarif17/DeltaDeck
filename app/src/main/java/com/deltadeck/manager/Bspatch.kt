@@ -1,6 +1,15 @@
 package com.deltadeck.manager
 
-import java.io.ByteArrayOutputStream
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.InputStream
+import java.io.OutputStream
+import java.io.RandomAccessFile
+
+private const val IO_BUFFER_SIZE = 64 * 1024
 
 /**
  * Pure-Kotlin BSDIFF40/BSDIFF42 patch applier (no JNI/NDK).
@@ -11,6 +20,8 @@ import java.io.ByteArrayOutputStream
  * starting with "BZh[1-9]" is decompressed with the built-in decoder below.
  * Integers are sign-magnitude int64: BSDIFF40 is little-endian and BSDIFF42
  * is big-endian. Every offset and length is bounds-checked and fails closed.
+ * APKs, patches, sections, and output are streamed through files with bounded
+ * buffers rather than being retained as whole-file arrays.
  */
 object Bspatch {
     const val MAX_PATCH_BYTES: Int = 32 * 1024 * 1024
@@ -21,13 +32,22 @@ object Bspatch {
         'F'.code.toByte(), 'F'.code.toByte(), '4'.code.toByte(),
     )
 
-    fun apply(old: ByteArray, patch: ByteArray): ByteArray {
-        if (patch.size > MAX_PATCH_BYTES) throw IllegalArgumentException("patch exceeds size cap")
-        if (patch.size < 32) throw IllegalArgumentException("patch too small")
-        for (i in MAGIC_PREFIX.indices) {
-            if (patch[i] != MAGIC_PREFIX[i]) throw IllegalArgumentException("bad magic")
+    /** Applies [patchFile] to [oldFile], writing the rebuilt APK to [outFile]. */
+    fun apply(oldFile: File, patchFile: File, outFile: File) {
+        val patchLength = patchFile.length()
+        if (patchLength > MAX_PATCH_BYTES.toLong()) {
+            throw IllegalArgumentException("patch exceeds size cap")
         }
-        val littleEndian = when (patch[7]) {
+        if (patchLength < 32L) throw IllegalArgumentException("patch too small")
+
+        val header = ByteArray(32)
+        FileInputStream(patchFile).use { input ->
+            readExactly(input, header, header.size)
+        }
+        for (i in MAGIC_PREFIX.indices) {
+            if (header[i] != MAGIC_PREFIX[i]) throw IllegalArgumentException("bad magic")
+        }
+        val littleEndian = when (header[7]) {
             '0'.code.toByte() -> true
             '2'.code.toByte() -> false
             else -> throw IllegalArgumentException("bad magic")
@@ -35,73 +55,239 @@ object Bspatch {
         fun offt(bytes: ByteArray, offset: Int): Long {
             return if (littleEndian) decodeOfftLe(bytes, offset) else decodeOfft(bytes, offset)
         }
-        val ctrlLen = offt(patch, 8)
-        val diffLen = offt(patch, 16)
-        val newLen = offt(patch, 24)
+        val ctrlLen = offt(header, 8)
+        val diffLen = offt(header, 16)
+        val newLen = offt(header, 24)
         if (ctrlLen < 0 || diffLen < 0) throw IllegalArgumentException("negative section length")
         if (newLen < 0 || newLen > MAX_OUTPUT_BYTES) {
             throw IllegalArgumentException("output exceeds size cap")
         }
-        if (ctrlLen > patch.size.toLong() || diffLen > patch.size.toLong()) {
+
+        val available = patchLength - 32L
+        if (ctrlLen > available || diffLen > available - ctrlLen) {
             throw IllegalArgumentException("truncated patch sections")
         }
-        val ctrlStart = 32
-        val diffStart = ctrlStart + ctrlLen.toInt()
-        val extraStart = diffStart + diffLen.toInt()
-        if (extraStart > patch.size) throw IllegalArgumentException("truncated patch sections")
+        val diffStart = 32L + ctrlLen
+        val extraStart = diffStart + diffLen
 
-        val ctrl = section(patch.copyOfRange(ctrlStart, diffStart))
-        val diff = section(patch.copyOfRange(diffStart, extraStart))
-        val extra = section(patch.copyOfRange(extraStart, patch.size))
+        var ctrlTemp: File? = null
+        var diffTemp: File? = null
+        var extraTemp: File? = null
+        var outputStarted = false
+        var outputComplete = false
+        try {
+            val parent = outFile.absoluteFile.parentFile
+                ?: throw IllegalArgumentException("output parent missing")
+            val ctrl = File.createTempFile("bsdiff-ctrl-", ".tmp", parent)
+            ctrlTemp = ctrl
+            val diff = File.createTempFile("bsdiff-diff-", ".tmp", parent)
+            diffTemp = diff
+            val extra = File.createTempFile("bsdiff-extra-", ".tmp", parent)
+            extraTemp = extra
 
-        val out = ByteArray(newLen.toInt())
-        val oldLen = old.size.toLong()
-        var oldPos = 0L
-        var ctrlPos = 0
-        var diffPos = 0
-        var extraPos = 0
-        var newPos = 0L
+            materializeSection(patchFile, 32L, ctrlLen, ctrl)
+            materializeSection(patchFile, diffStart, diffLen, diff)
+            materializeSection(patchFile, extraStart, patchLength - extraStart, extra)
 
-        while (newPos < newLen) {
-            if (ctrlPos + 24 > ctrl.size) throw IllegalArgumentException("truncated control block")
-            val x = offt(ctrl, ctrlPos)
-            val y = offt(ctrl, ctrlPos + 8)
-            val z = offt(ctrl, ctrlPos + 16)
-            ctrlPos += 24
-            if (x < 0 || y < 0) throw IllegalArgumentException("negative copy length")
-            if (x > newLen - newPos) throw IllegalArgumentException("output overflow")
-            if (x > diff.size.toLong() - diffPos) throw IllegalArgumentException("diff block overrun")
-            var i = 0L
-            while (i < x) {
-                val idx = addOldPos(oldPos, i)
-                val a: Byte = if (idx >= 0 && idx < oldLen) old[idx.toInt()] else 0
-                val b = diff[diffPos + i.toInt()]
-                out[(newPos + i).toInt()] = (a + b).toByte()
-                i++
+            outputStarted = true
+            val written = BufferedOutputStream(FileOutputStream(outFile)).use { output ->
+                applySections(
+                    oldFile = oldFile,
+                    ctrlFile = ctrl,
+                    diffFile = diff,
+                    extraFile = extra,
+                    output = output,
+                    newLen = newLen,
+                    littleEndian = littleEndian,
+                )
             }
-            oldPos = addOldPos(oldPos, x)
-            diffPos += x.toInt()
-            newPos += x
-            if (y > extra.size.toLong() - extraPos) {
-                throw IllegalArgumentException("extra block overrun")
-            }
-            if (y > newLen - newPos) throw IllegalArgumentException("output overflow")
-            System.arraycopy(extra, extraPos, out, newPos.toInt(), y.toInt())
-            extraPos += y.toInt()
-            newPos += y
-            oldPos = addOldPos(oldPos, z)
+            if (written != newLen) throw IllegalArgumentException("output length mismatch")
+            outputComplete = true
+        } finally {
+            ctrlTemp?.delete()
+            diffTemp?.delete()
+            extraTemp?.delete()
+            if (outputStarted && !outputComplete) outFile.delete()
         }
-        if (newPos != newLen) throw IllegalArgumentException("output length mismatch")
-        return out
     }
 
-    private fun section(bytes: ByteArray): ByteArray {
-        val isBzip2 = bytes.size >= 4 &&
-            bytes[0] == 'B'.code.toByte() &&
-            bytes[1] == 'Z'.code.toByte() &&
-            bytes[2] == 'h'.code.toByte() &&
-            bytes[3] >= '1'.code.toByte() && bytes[3] <= '9'.code.toByte()
-        return if (isBzip2) Bunzip2.decompress(bytes, MAX_OUTPUT_BYTES.toInt()) else bytes
+    /** Copies or decompresses one patch-file range into a temporary section file. */
+    private fun materializeSection(patchFile: File, start: Long, length: Long, dest: File) {
+        FileInputStream(patchFile).use { fileInput ->
+            fileInput.channel.position(start)
+            val bounded = BoundedInputStream(fileInput, length)
+            BufferedInputStream(bounded, IO_BUFFER_SIZE).use { input ->
+                input.mark(4)
+                val header = ByteArray(4)
+                val count = readUpTo(input, header, header.size)
+                input.reset()
+                val isBzip2 = count == 4 &&
+                    header[0] == 'B'.code.toByte() &&
+                    header[1] == 'Z'.code.toByte() &&
+                    header[2] == 'h'.code.toByte() &&
+                    header[3] >= '1'.code.toByte() && header[3] <= '9'.code.toByte()
+
+                BufferedOutputStream(FileOutputStream(dest)).use { output ->
+                    if (isBzip2) {
+                        Bunzip2.decompress(input, output, MAX_OUTPUT_BYTES)
+                    } else {
+                        copyExactly(input, output, length)
+                    }
+                }
+            }
+        }
+    }
+
+    /** Streams control, diff, and extra segments without whole-file arrays. */
+    private fun applySections(
+        oldFile: File,
+        ctrlFile: File,
+        diffFile: File,
+        extraFile: File,
+        output: OutputStream,
+        newLen: Long,
+        littleEndian: Boolean,
+    ): Long {
+        val oldLength = oldFile.length()
+        val diffLength = diffFile.length()
+        val extraLength = extraFile.length()
+        val control = ByteArray(24)
+        val diffBuffer = ByteArray(IO_BUFFER_SIZE)
+        val oldBuffer = ByteArray(IO_BUFFER_SIZE)
+        var oldPos = 0L
+        var diffPos = 0L
+        var extraPos = 0L
+        var written = 0L
+
+        fun offt(bytes: ByteArray, offset: Int): Long {
+            return if (littleEndian) decodeOfftLe(bytes, offset) else decodeOfft(bytes, offset)
+        }
+
+        fun checkOutput(amount: Long) {
+            if (amount < 0 || amount > MAX_OUTPUT_BYTES - written) {
+                throw IllegalArgumentException("output exceeds size cap")
+            }
+        }
+
+        return RandomAccessFile(oldFile, "r").use { old ->
+            BufferedInputStream(FileInputStream(ctrlFile), IO_BUFFER_SIZE).use { ctrl ->
+                BufferedInputStream(FileInputStream(diffFile), IO_BUFFER_SIZE).use { diff ->
+                    BufferedInputStream(FileInputStream(extraFile), IO_BUFFER_SIZE).use { extra ->
+                        while (written < newLen) {
+                            readExactly(ctrl, control, control.size)
+                            val x = offt(control, 0)
+                            val y = offt(control, 8)
+                            val z = offt(control, 16)
+                            if (x < 0 || y < 0) throw IllegalArgumentException("negative copy length")
+                            if (x > newLen - written) throw IllegalArgumentException("output overflow")
+                            if (x > diffLength - diffPos) {
+                                throw IllegalArgumentException("diff block overrun")
+                            }
+
+                            var i = 0L
+                            while (i < x) {
+                                val chunkLength = minOf(IO_BUFFER_SIZE.toLong(), x - i).toInt()
+                                readExactly(diff, diffBuffer, chunkLength)
+                                var chunkOffset = 0
+                                while (chunkOffset < chunkLength) {
+                                    val oldIndex = addOldPos(oldPos, i + chunkOffset)
+                                    val remainingInChunk = chunkLength - chunkOffset
+                                    val runLength: Int
+                                    if (oldIndex < 0) {
+                                        // Bytes before the old APK are zero; raw diff bytes are unchanged.
+                                        runLength = if (oldIndex <= -remainingInChunk.toLong()) {
+                                            remainingInChunk
+                                        } else {
+                                            (-oldIndex).toInt()
+                                        }
+                                        checkOutput(runLength.toLong())
+                                        output.write(diffBuffer, chunkOffset, runLength)
+                                        written += runLength.toLong()
+                                        chunkOffset += runLength
+                                    } else if (oldIndex >= oldLength) {
+                                        // Bytes past the old APK are zero as well.
+                                        runLength = remainingInChunk
+                                        checkOutput(runLength.toLong())
+                                        output.write(diffBuffer, chunkOffset, runLength)
+                                        written += runLength.toLong()
+                                        chunkOffset += runLength
+                                    } else {
+                                        val available = oldLength - oldIndex
+                                        runLength = minOf(
+                                            minOf(remainingInChunk.toLong(), available),
+                                            IO_BUFFER_SIZE.toLong(),
+                                        ).toInt()
+                                        old.seek(oldIndex)
+                                        old.readFully(oldBuffer, 0, runLength)
+                                        for (j in 0 until runLength) {
+                                            val sum = oldBuffer[j].toInt() + diffBuffer[chunkOffset + j].toInt()
+                                            oldBuffer[j] = (sum and 0xFF).toByte()
+                                        }
+                                        checkOutput(runLength.toLong())
+                                        output.write(oldBuffer, 0, runLength)
+                                        written += runLength.toLong()
+                                        chunkOffset += runLength
+                                    }
+                                }
+                                i += chunkLength.toLong()
+                            }
+                            oldPos = addOldPos(oldPos, x)
+                            diffPos += x
+
+                            if (y > extraLength - extraPos) {
+                                throw IllegalArgumentException("extra block overrun")
+                            }
+                            if (y > newLen - written) throw IllegalArgumentException("output overflow")
+                            var remainingY = y
+                            while (remainingY > 0) {
+                                val chunkLength = minOf(IO_BUFFER_SIZE.toLong(), remainingY).toInt()
+                                readExactly(extra, diffBuffer, chunkLength)
+                                checkOutput(chunkLength.toLong())
+                                output.write(diffBuffer, 0, chunkLength)
+                                written += chunkLength.toLong()
+                                extraPos += chunkLength.toLong()
+                                remainingY -= chunkLength.toLong()
+                            }
+                            oldPos = addOldPos(oldPos, z)
+                        }
+                        written
+                    }
+                }
+            }
+        }
+    }
+
+    private fun copyExactly(input: InputStream, output: OutputStream, length: Long) {
+        val buffer = ByteArray(IO_BUFFER_SIZE)
+        var remaining = length
+        while (remaining > 0) {
+            val count = input.read(buffer, 0, minOf(buffer.size.toLong(), remaining).toInt())
+            if (count < 0) throw IllegalArgumentException("truncated patch section")
+            if (count == 0) continue
+            output.write(buffer, 0, count)
+            remaining -= count.toLong()
+        }
+    }
+
+    private fun readExactly(input: InputStream, buffer: ByteArray, length: Int) {
+        var position = 0
+        while (position < length) {
+            val count = input.read(buffer, position, length - position)
+            if (count < 0) throw IllegalArgumentException("unexpected end of patch stream")
+            if (count == 0) continue
+            position += count
+        }
+    }
+
+    private fun readUpTo(input: InputStream, buffer: ByteArray, length: Int): Int {
+        var position = 0
+        while (position < length) {
+            val count = input.read(buffer, position, length - position)
+            if (count < 0) break
+            if (count == 0) continue
+            position += count
+        }
+        return position
     }
 
     /** Signed-64 big-endian with the sign in the top bit of the first byte (0x80). */
@@ -135,6 +321,29 @@ object Bspatch {
     }
 }
 
+/** A bounded view of one patch-file section; it never reads beyond that section. */
+private class BoundedInputStream(
+    private val delegate: InputStream,
+    private var remaining: Long,
+) : InputStream() {
+    override fun read(): Int {
+        if (remaining <= 0) return -1
+        val value = delegate.read()
+        if (value >= 0) remaining--
+        return value
+    }
+
+    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+        if (length == 0) return 0
+        if (remaining <= 0) return -1
+        val count = delegate.read(buffer, offset, minOf(length.toLong(), remaining).toInt())
+        if (count > 0) remaining -= count.toLong()
+        return count
+    }
+
+    override fun close() = delegate.close()
+}
+
 /** Minimal pure-Kotlin bzip2 stream decompressor with block and stream CRC checks. */
 internal object Bunzip2 {
     private const val BLOCK_MAGIC: Long = 0x314159265359L
@@ -148,8 +357,9 @@ internal object Bunzip2 {
         c
     }
 
-    fun decompress(data: ByteArray, maxOutput: Int): ByteArray {
-        val br = BitReader(data)
+    /** Decompresses from [input] to [out], enforcing the output cap while writing. */
+    fun decompress(input: InputStream, out: OutputStream, maxOutput: Long) {
+        val br = BitReader(input)
         if (br.readBits(8) != 'B'.code || br.readBits(8) != 'Z'.code ||
             br.readBits(8) != 'h'.code
         ) {
@@ -161,7 +371,7 @@ internal object Bunzip2 {
         }
         val maxBlock = 900_000 * (digit - '0'.code) + 1024
 
-        val out = ByteArrayOutputStream()
+        var written = 0L
         var combinedCrc = 0
         var blockCount = 0
 
@@ -310,9 +520,10 @@ internal object Bunzip2 {
             var idx = nextPos[origPtr]
 
             fun emitFinal(b: Int) {
+                if (written >= maxOutput) throw IllegalArgumentException("bzip2 output exceeds cap")
                 out.write(b)
+                written++
                 crc = (crc shl 8) xor CRC_TABLE[((crc ushr 24) xor b) and 0xFF]
-                if (out.size() > maxOutput) throw IllegalArgumentException("bzip2 output exceeds cap")
             }
 
             repeat(nblock) {
@@ -345,7 +556,6 @@ internal object Bunzip2 {
             blockCount++
             if (blockCount > 100_000) throw IllegalArgumentException("too many bzip2 blocks")
         }
-        return out.toByteArray()
     }
 }
 
@@ -389,13 +599,27 @@ private class HuffTable(lengths: IntArray) {
     }
 }
 
-private class BitReader(private val data: ByteArray) {
+/** Bounded buffered bit reader over an InputStream. */
+private class BitReader(private val input: InputStream) {
+    private val buffer = ByteArray(IO_BUFFER_SIZE)
     private var bytePos = 0
     private var bitPos = 0
+    private var limit = 0
+
+    private fun fill() {
+        while (true) {
+            limit = input.read(buffer)
+            if (limit < 0) throw IllegalArgumentException("unexpected end of bzip2 stream")
+            if (limit > 0) {
+                bytePos = 0
+                return
+            }
+        }
+    }
 
     fun readBit(): Int {
-        if (bytePos >= data.size) throw IllegalArgumentException("unexpected end of bzip2 stream")
-        val bit = (data[bytePos].toInt() ushr (7 - bitPos)) and 1
+        if (bytePos >= limit) fill()
+        val bit = (buffer[bytePos].toInt() ushr (7 - bitPos)) and 1
         bitPos++
         if (bitPos == 8) {
             bitPos = 0
