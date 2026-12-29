@@ -2,8 +2,11 @@ package com.deltadeck.manager
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageInfo
+import android.content.pm.PackageManager
 import android.os.Build
 import androidx.core.content.FileProvider
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import kotlinx.coroutines.CancellationException
@@ -19,14 +22,15 @@ class SignerMismatchException : Exception("signer mismatch")
 class PatchStageException(reason: String) : Exception(reason)
 
 /**
- * On-device updater for DeltaDeck releases. The manifest request is deliberately unauthenticated:
- * it must not reuse the stored GitHub token. All blocking network and disk work is dispatched to IO;
- * status callbacks run on the caller's dispatcher (MainViewModel uses the main dispatcher).
+ * On-device updater for DeltaDeck and indexed target apps. Every request is unauthenticated:
+ * it must not reuse the stored GitHub token. All blocking network and disk work is dispatched to
+ * IO; status callbacks run on the caller's dispatcher (MainViewModel uses the main dispatcher).
  */
 class Updater(
     private val context: Context,
     private val client: OkHttpClient = OkHttpClient(),
 ) {
+    /** The existing DeltaDeck self-update flow; its statuses and ordering remain unchanged. */
     suspend fun checkAndUpdate(onStatus: (String) -> Unit) {
         try {
             run(onStatus)
@@ -54,23 +58,138 @@ class Updater(
             return
         }
 
+        updateFromManifest(
+            manifest = manifest,
+            installedCode = installedCode,
+            targetPackage = context.packageName,
+            requiredSigner = null,
+            displayName = null,
+            ignoreBlankManifestSigner = false,
+            onStatus = onStatus,
+            onInstallerLaunch = {},
+        )
+    }
+
+    /** Finds installed, non-DeltaDeck apps whose indexed version is newer. */
+    suspend fun loadAppUpdates(): List<AppUpdateRow> = withContext(Dispatchers.IO) {
+        val entries = CrossAppIndexParser.parse(httpGetText(APP_INDEX_URL), context.packageName)
+        entries.mapNotNull { entry ->
+            if (entry.packageName == context.packageName) return@mapNotNull null
+            val info = try {
+                context.packageManager.getPackageInfo(entry.packageName, 0)
+            } catch (_: PackageManager.NameNotFoundException) {
+                return@mapNotNull null
+            }
+            val installedCode = versionCode(info)
+            if (installedCode >= entry.latestVersionCode) return@mapNotNull null
+            AppUpdateRow(
+                entry = entry,
+                installedVersionName = info.versionName ?: "?",
+                installedVersionCode = installedCode,
+            )
+        }
+    }
+
+    /** Updates one indexed target using the same patch/full/signer engine as self-update. */
+    suspend fun updateApp(
+        row: AppUpdateRow,
+        onStatus: (String) -> Unit,
+        onInstallerLaunch: () -> Unit = {},
+    ) {
+        try {
+            val entry = row.entry
+            // The permission check is deliberately first: no manifest or APK request is made
+            // when Android will not allow this app to install updates.
+            if (!canRequestInstalls()) {
+                onStatus(TEXT_PERMISSION)
+                return
+            }
+            if (entry.packageName == context.packageName) {
+                throw IllegalArgumentException("own package")
+            }
+            val manifest = UpdateManifestParser.parse(
+                withContext(Dispatchers.IO) { httpGetText(entry.updateJsonUrl) },
+                entry.packageName,
+            )
+            if (manifest.versionCode != entry.latestVersionCode) {
+                throw IOException("manifest version mismatch")
+            }
+            val installedInfo = withContext(Dispatchers.IO) {
+                context.packageManager.getPackageInfo(entry.packageName, 0)
+            }
+            val installedCode = versionCode(installedInfo)
+            if (installedCode >= manifest.versionCode) {
+                onStatus(TEXT_ALL_APPS_UP_TO_DATE)
+                return
+            }
+
+            updateFromManifest(
+                manifest = manifest,
+                installedCode = installedCode,
+                targetPackage = entry.packageName,
+                requiredSigner = entry.signerCertSha256,
+                displayName = entry.displayName,
+                ignoreBlankManifestSigner = true,
+                onStatus = onStatus,
+                onInstallerLaunch = onInstallerLaunch,
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: SignerMismatchException) {
+            onStatus(TEXT_SIGNER)
+        } catch (_: Exception) {
+            onStatus(TEXT_GENERIC_ERROR)
+        }
+    }
+
+    /** The single patch/full orchestration used by both self-update and indexed targets. */
+    private suspend fun updateFromManifest(
+        manifest: UpdateManifest,
+        installedCode: Long,
+        targetPackage: String,
+        requiredSigner: String?,
+        displayName: String?,
+        ignoreBlankManifestSigner: Boolean,
+        onStatus: (String) -> Unit,
+        onInstallerLaunch: () -> Unit,
+    ) {
         val patch = manifest.patches.firstOrNull {
             it.format == "bsdiff" && it.fromVersionCode == installedCode
         }
         val file: File = if (patch != null) {
             try {
-                patchStage(manifest, patch, onStatus)
+                patchStage(
+                    manifest = manifest,
+                    patch = patch,
+                    onStatus = onStatus,
+                    targetPackage = targetPackage,
+                    requiredSigner = requiredSigner,
+                    displayName = displayName,
+                    ignoreBlankManifestSigner = ignoreBlankManifestSigner,
+                )
             } catch (e: CancellationException) {
                 throw e
             } catch (e: SignerMismatchException) {
                 // A signer failure is a hard block, never a reason to try the full APK.
                 throw e
-            } catch (_: Exception) {
+            } catch (_: PatchStageException) {
                 onStatus(TEXT_PATCH_FAILED)
-                fullStage(manifest, onStatus)
+                fullStage(
+                    manifest = manifest,
+                    onStatus = onStatus,
+                    targetPackage = targetPackage,
+                    requiredSigner = requiredSigner,
+                    ignoreBlankManifestSigner = ignoreBlankManifestSigner,
+                )
             }
         } else {
-            fullStage(manifest, onStatus)
+            fullStage(
+                manifest = manifest,
+                onStatus = onStatus,
+                targetPackage = targetPackage,
+                requiredSigner = requiredSigner,
+                ignoreBlankManifestSigner = ignoreBlankManifestSigner,
+            )
         }
 
         if (!canRequestInstalls()) {
@@ -78,6 +197,7 @@ class Updater(
             return
         }
         onStatus(TEXT_READY)
+        onInstallerLaunch()
         openInstaller(file)
     }
 
@@ -85,21 +205,45 @@ class Updater(
         manifest: UpdateManifest,
         patch: PatchEntry,
         onStatus: (String) -> Unit,
+        targetPackage: String = context.packageName,
+        requiredSigner: String? = null,
+        displayName: String? = null,
+        ignoreBlankManifestSigner: Boolean = false,
     ): File {
+        val title = displayName?.let { "Update $it v${manifest.versionName}" }
+            ?: "Update v${manifest.versionName}"
         onStatus(
-            "Update v${manifest.versionName} available: patch ${formatSize(patch.size)} " +
+            "$title available: patch ${formatSize(patch.size)} " +
                 "instead of full ${formatSize(manifest.fullApk.size)}. Downloading patch..."
         )
-        val patchBytes = withContext(Dispatchers.IO) { httpGetBytes(patch.url) }
-        if (patchBytes.size > Bspatch.MAX_PATCH_BYTES ||
-            patchBytes.size.toLong() != patch.size ||
-            Verifier.sha256Hex(patchBytes) != patch.sha256.lowercase()
-        ) {
-            throw PatchStageException("patch verification failed")
+        val patchBytes = try {
+            withContext(Dispatchers.IO) {
+                httpGetBytes(patch.url, Bspatch.MAX_PATCH_BYTES.toLong())
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            throw PatchStageException(e.message ?: e.javaClass.simpleName)
         }
+        val patchVerified = try {
+            patchBytes.size <= Bspatch.MAX_PATCH_BYTES &&
+                patchBytes.size.toLong() == patch.size &&
+                Verifier.sha256Hex(patchBytes) == patch.sha256.lowercase()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            false
+        }
+        if (!patchVerified) throw PatchStageException("patch verification failed")
 
-        val oldBytes = withContext(Dispatchers.IO) {
-            File(installedSourceDir()).readBytes()
+        val oldBytes = try {
+            withContext(Dispatchers.IO) {
+                File(installedSourceDir(targetPackage)).readBytes()
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            throw PatchStageException(e.message ?: e.javaClass.simpleName)
         }
         onStatus(TEXT_REBUILDING)
         val rebuilt: ByteArray = try {
@@ -109,22 +253,42 @@ class Updater(
         } catch (e: Exception) {
             throw PatchStageException(e.message ?: e.javaClass.simpleName)
         }
-
-        if (rebuilt.size.toLong() > Bspatch.MAX_OUTPUT_BYTES ||
-            Verifier.sha256Hex(rebuilt) != manifest.fullApk.sha256.lowercase()
-        ) {
-            throw PatchStageException("rebuilt hash mismatch")
+        val rebuiltVerified = try {
+            rebuilt.size.toLong() <= Bspatch.MAX_OUTPUT_BYTES &&
+                Verifier.sha256Hex(rebuilt) == manifest.fullApk.sha256.lowercase()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            false
         }
+        if (!rebuiltVerified) throw PatchStageException("rebuilt hash mismatch")
+
+        // Output-write failures are not patch-download/apply failures; cross-app callers
+        // report them as generic errors instead of incorrectly downloading the full APK.
         val outFile = withContext(Dispatchers.IO) {
             updateFile().also { it.writeBytes(rebuilt) }
         }
-        checkSigner(outFile, manifest)
+        checkSigner(
+            file = outFile,
+            manifest = manifest,
+            targetPackage = targetPackage,
+            requiredSigner = requiredSigner,
+            ignoreBlankManifestSigner = ignoreBlankManifestSigner,
+        )
         return outFile
     }
 
-    private suspend fun fullStage(manifest: UpdateManifest, onStatus: (String) -> Unit): File {
+    private suspend fun fullStage(
+        manifest: UpdateManifest,
+        onStatus: (String) -> Unit,
+        targetPackage: String = context.packageName,
+        requiredSigner: String? = null,
+        ignoreBlankManifestSigner: Boolean = false,
+    ): File {
         onStatus(TEXT_DOWNLOADING_FULL)
-        val bytes = withContext(Dispatchers.IO) { httpGetBytes(manifest.fullApk.url) }
+        val bytes = withContext(Dispatchers.IO) {
+            httpGetBytes(manifest.fullApk.url, Bspatch.MAX_OUTPUT_BYTES)
+        }
         if (bytes.size.toLong() > Bspatch.MAX_OUTPUT_BYTES ||
             bytes.size.toLong() != manifest.fullApk.size ||
             Verifier.sha256Hex(bytes) != manifest.fullApk.sha256.lowercase()
@@ -134,22 +298,40 @@ class Updater(
         val outFile = withContext(Dispatchers.IO) {
             updateFile().also { it.writeBytes(bytes) }
         }
-        checkSigner(outFile, manifest)
+        checkSigner(
+            file = outFile,
+            manifest = manifest,
+            targetPackage = targetPackage,
+            requiredSigner = requiredSigner,
+            ignoreBlankManifestSigner = ignoreBlankManifestSigner,
+        )
         return outFile
     }
 
-    /** Any inability to establish the signer is also a hard block; never install unverified bytes. */
-    private suspend fun checkSigner(file: File, manifest: UpdateManifest) {
+    /** Any inability to establish either signer is a hard block; never install unverified bytes. */
+    private suspend fun checkSigner(
+        file: File,
+        manifest: UpdateManifest,
+        targetPackage: String = context.packageName,
+        requiredSigner: String? = null,
+        ignoreBlankManifestSigner: Boolean = false,
+    ) {
         try {
             val installed = withContext(Dispatchers.IO) {
-                SignerCheck.installedSignerSha256(context)
+                SignerCheck.installedSignerSha256(context, targetPackage)
             } ?: throw SignerMismatchException()
             val archive = withContext(Dispatchers.IO) {
                 SignerCheck.archiveSignerSha256(context, file)
             } ?: throw SignerMismatchException()
             if (!archive.equals(installed, ignoreCase = true)) throw SignerMismatchException()
-            val expected = manifest.signerCertSha256
-            if (expected != null && !archive.equals(expected, ignoreCase = true)) {
+            val manifestSigner = manifest.signerCertSha256
+            if (manifestSigner != null &&
+                (!ignoreBlankManifestSigner || manifestSigner.isNotBlank()) &&
+                !archive.equals(manifestSigner, ignoreCase = true)
+            ) {
+                throw SignerMismatchException()
+            }
+            if (requiredSigner != null && !archive.equals(requiredSigner, ignoreCase = true)) {
                 throw SignerMismatchException()
             }
         } catch (e: SignerMismatchException) {
@@ -196,6 +378,10 @@ class Updater(
 
     private fun installedVersionCode(): Long {
         val info = context.packageManager.getPackageInfo(context.packageName, 0)
+        return versionCode(info)
+    }
+
+    private fun versionCode(info: PackageInfo): Long {
         return if (Build.VERSION.SDK_INT >= 28) {
             info.longVersionCode
         } else {
@@ -204,22 +390,39 @@ class Updater(
         }
     }
 
-    private fun installedSourceDir(): String {
-        val info = context.packageManager.getPackageInfo(context.packageName, 0)
-        return info.applicationInfo?.sourceDir ?: throw IOException("installed source missing")
+    private fun installedSourceDir(packageName: String = context.packageName): String {
+        val info = context.packageManager.getApplicationInfo(packageName, 0)
+        return info.sourceDir ?: throw IOException("installed source missing")
     }
 
     private fun httpGetText(url: String): String {
         return httpGetBytes(url).toString(Charsets.UTF_8)
     }
 
-    private fun httpGetBytes(url: String): ByteArray {
+    private fun httpGetBytes(url: String, maxBytes: Long? = null): ByteArray {
         // No Authorization header: this updater never uses the stored GitHub token.
         val request = Request.Builder().url(url).get().build()
         client.newCall(request).execute().use { response ->
             if (!response.isSuccessful) throw IOException("HTTP ${response.code}")
             val body = response.body ?: throw IOException("empty response")
-            return body.bytes()
+            val cap = maxBytes ?: Long.MAX_VALUE
+            if (body.contentLength() > cap) {
+                throw IOException("download exceeds size cap")
+            }
+            val output = ByteArrayOutputStream()
+            body.byteStream().use { input ->
+                val buffer = ByteArray(8192)
+                while (true) {
+                    val count = input.read(buffer)
+                    if (count < 0) break
+                    if (count == 0) continue
+                    if (output.size().toLong() + count > cap) {
+                        throw IOException("download exceeds size cap")
+                    }
+                    output.write(buffer, 0, count)
+                }
+            }
+            return output.toByteArray()
         }
     }
 
@@ -234,7 +437,11 @@ class Updater(
     companion object {
         const val MANIFEST_URL =
             "https://github.com/Almuarif17/DeltaDeck/releases/latest/download/update.json"
+        const val APP_INDEX_URL =
+            "https://raw.githubusercontent.com/Almuarif17/udu-Patches/main/index.json"
         const val TEXT_CHECKING = "Checking for updates..."
+        const val TEXT_CHECKING_APPS = "Checking app updates..."
+        const val TEXT_ALL_APPS_UP_TO_DATE = "All apps are up to date."
         const val TEXT_REBUILDING = "Rebuilding update on this phone..."
         const val TEXT_PATCH_FAILED =
             "Patch failed (patch verification failed). Downloading full update instead..."
