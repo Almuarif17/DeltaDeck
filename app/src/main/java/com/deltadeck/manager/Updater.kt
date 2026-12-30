@@ -109,6 +109,15 @@ class Updater(
             if (entry.packageName == context.packageName) {
                 throw IllegalArgumentException("own package")
             }
+            val installedSigner = withContext(Dispatchers.IO) {
+                SignerCheck.installedSignerSha256(context, entry.packageName)
+            }
+            if (installedSigner == null ||
+                !installedSigner.equals(entry.signerCertSha256, ignoreCase = true)
+            ) {
+                onStatus(TEXT_SIGNER)
+                return
+            }
             val manifest = UpdateManifestParser.parse(
                 withContext(Dispatchers.IO) { httpGetText(entry.updateJsonUrl) },
                 entry.packageName,
