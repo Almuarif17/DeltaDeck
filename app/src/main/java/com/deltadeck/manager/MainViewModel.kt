@@ -32,6 +32,7 @@ data class SelfUpdateState(
     val currentVersion: String = "Current version: unavailable",
     val status: String? = null,
     val busy: Boolean = false,
+    val signerBlockPackage: String? = null,
 )
 
 data class AppUpdateState(
@@ -39,6 +40,7 @@ data class AppUpdateState(
     val status: String? = null,
     val checking: Boolean = false,
     val updatingPackage: String? = null,
+    val signerBlockPackage: String? = null,
 ) {
     val busy: Boolean
         get() = checking || updatingPackage != null
@@ -212,12 +214,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     /** Starts one unauthenticated update check; the button stays busy until every step ends. */
     fun checkForUpdates() {
         if (updateState.busy || appUpdateState.busy) return
+        clearSignerBlocks()
         updateState = updateState.copy(busy = true, status = Updater.TEXT_CHECKING)
         viewModelScope.launch {
             try {
-                updater.checkAndUpdate { status ->
-                    updateState = updateState.copy(status = status)
-                }
+                updater.checkAndUpdate(
+                    onStatus = { status ->
+                        updateState = updateState.copy(status = status)
+                    },
+                    onSignerBlock = { packageName ->
+                        updateState = updateState.copy(signerBlockPackage = packageName)
+                    },
+                )
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
@@ -238,6 +246,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     /** Fetches the public index and lists only installed targets with a newer version code. */
     fun checkAppUpdates() {
         if (appUpdateState.busy || updateState.busy) return
+        clearSignerBlocks()
         val generation = ++appUpdateGeneration
         appUpdateJob?.cancel()
         appUpdateState = appUpdateState.copy(
@@ -270,6 +279,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     /** Starts exactly one target update. The engine performs the permission check first. */
     fun updateApp(row: AppUpdateRow) {
         if (appUpdateState.busy || updateState.busy) return
+        clearSignerBlocks()
         refreshAppUpdatesOnResume = false
         appUpdateState = appUpdateState.copy(
             updatingPackage = row.entry.packageName,
@@ -283,6 +293,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         appUpdateState = appUpdateState.copy(status = status)
                     },
                     onInstallerLaunch = { refreshAppUpdatesOnResume = true },
+                    onSignerBlock = { packageName ->
+                        appUpdateState = appUpdateState.copy(signerBlockPackage = packageName)
+                    },
                 )
             } catch (e: CancellationException) {
                 throw e
@@ -292,6 +305,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 appUpdateState = appUpdateState.copy(updatingPackage = null)
             }
         }
+    }
+
+    fun dismissSignerBlock() {
+        clearSignerBlocks()
+    }
+
+    fun showSignerBlockError(packageName: String) {
+        when {
+            updateState.signerBlockPackage == packageName -> {
+                updateState = updateState.copy(status = Updater.TEXT_GENERIC_ERROR)
+            }
+            appUpdateState.signerBlockPackage == packageName -> {
+                appUpdateState = appUpdateState.copy(status = Updater.TEXT_GENERIC_ERROR)
+            }
+            else -> showError(Updater.TEXT_GENERIC_ERROR)
+        }
+    }
+
+    private fun clearSignerBlocks() {
+        updateState = updateState.copy(signerBlockPackage = null)
+        appUpdateState = appUpdateState.copy(signerBlockPackage = null)
     }
 
     /** Loads the user and repositories. */

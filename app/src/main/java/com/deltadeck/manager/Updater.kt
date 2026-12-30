@@ -32,20 +32,37 @@ class Updater(
     private val context: Context,
     private val client: OkHttpClient = OkHttpClient(),
 ) {
-    /** The existing DeltaDeck self-update flow; its statuses and ordering remain unchanged. */
-    suspend fun checkAndUpdate(onStatus: (String) -> Unit) {
+    /** The existing DeltaDeck self-update flow, with signer blocking before any download. */
+    suspend fun checkAndUpdate(
+        onStatus: (String) -> Unit,
+        onSignerBlock: (String) -> Unit = {},
+    ) {
         try {
-            run(onStatus)
+            run(onStatus, onSignerBlock)
         } catch (e: CancellationException) {
             throw e
         } catch (_: SignerMismatchException) {
+            onSignerBlock(context.packageName)
             onStatus(TEXT_SIGNER)
         } catch (_: Exception) {
             onStatus(TEXT_GENERIC_ERROR)
         }
     }
 
-    private suspend fun run(onStatus: (String) -> Unit) {
+    private suspend fun run(
+        onStatus: (String) -> Unit,
+        onSignerBlock: (String) -> Unit = {},
+    ) {
+        val installedSigner = withContext(Dispatchers.IO) {
+            SignerCheck.installedSignerSha256(context, context.packageName)
+        }
+        if (installedSigner == null ||
+            !installedSigner.equals(EXPECTED_SELF_SIGNER_SHA256, ignoreCase = true)
+        ) {
+            onSignerBlock(context.packageName)
+            onStatus(TEXT_SIGNER)
+            return
+        }
         onStatus(TEXT_CHECKING)
         val installedName = installedVersionName()
         val installedCode = installedVersionCode()
@@ -64,7 +81,7 @@ class Updater(
             manifest = manifest,
             installedCode = installedCode,
             targetPackage = context.packageName,
-            requiredSigner = null,
+            requiredSigner = EXPECTED_SELF_SIGNER_SHA256,
             displayName = null,
             ignoreBlankManifestSigner = false,
             onStatus = onStatus,
@@ -97,6 +114,7 @@ class Updater(
         row: AppUpdateRow,
         onStatus: (String) -> Unit,
         onInstallerLaunch: () -> Unit = {},
+        onSignerBlock: (String) -> Unit = {},
     ) {
         try {
             val entry = row.entry
@@ -115,6 +133,7 @@ class Updater(
             if (installedSigner == null ||
                 !installedSigner.equals(entry.signerCertSha256, ignoreCase = true)
             ) {
+                onSignerBlock(entry.packageName)
                 onStatus(TEXT_SIGNER)
                 return
             }
@@ -147,6 +166,7 @@ class Updater(
         } catch (e: CancellationException) {
             throw e
         } catch (_: SignerMismatchException) {
+            onSignerBlock(row.entry.packageName)
             onStatus(TEXT_SIGNER)
         } catch (_: Exception) {
             onStatus(TEXT_GENERIC_ERROR)
@@ -184,6 +204,8 @@ class Updater(
                 // A signer failure is a hard block, never a reason to try the full APK.
                 throw e
             } catch (_: PatchStageException) {
+                // SignerMismatchException is rethrown above and never reaches fullStage;
+                // this fallback is only for patch failures after the precheck passed.
                 onStatus(TEXT_PATCH_FAILED)
                 fullStage(
                     manifest = manifest,
@@ -495,6 +517,8 @@ class Updater(
     }
 
     companion object {
+        const val EXPECTED_SELF_SIGNER_SHA256 =
+            "9932932c29e37d5658b1caa9868ed4b4f4a52f99532e07b2c109bf090ea1bf15"
         const val MANIFEST_URL =
             "https://github.com/Almuarif17/DeltaDeck/releases/latest/download/update.json"
         const val APP_INDEX_URL =

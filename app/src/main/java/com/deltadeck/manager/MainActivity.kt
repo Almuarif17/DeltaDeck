@@ -2,6 +2,7 @@ package com.deltadeck.manager
 
 import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -25,6 +26,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.Card
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -45,6 +47,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 
 /** The repository secrets a signed Android release needs. */
@@ -141,6 +144,8 @@ private fun App(viewModel: MainViewModel, openPage: (String) -> Unit) {
                 state = viewModel.updateState,
                 onCheck = viewModel::checkForUpdates,
                 appUpdatesBusy = viewModel.appUpdateState.busy,
+                onDismissSignerBlock = viewModel::dismissSignerBlock,
+                onSignerBlockError = viewModel::showSignerBlockError,
             )
             when (ui.screen) {
                 Screen.LOADING -> Text(text = "Loading...")
@@ -161,6 +166,8 @@ private fun App(viewModel: MainViewModel, openPage: (String) -> Unit) {
                     selfUpdateBusy = viewModel.updateState.busy,
                     onCheckAppUpdates = viewModel::checkAppUpdates,
                     onUpdateApp = viewModel::updateApp,
+                    onDismissSignerBlock = viewModel::dismissSignerBlock,
+                    onSignerBlockError = viewModel::showSignerBlockError,
                 )
             }
             ui.error?.let { Text(text = it, color = MaterialTheme.colorScheme.error) }
@@ -173,6 +180,8 @@ private fun SelfUpdateSection(
     state: SelfUpdateState,
     onCheck: () -> Unit,
     appUpdatesBusy: Boolean,
+    onDismissSignerBlock: () -> Unit,
+    onSignerBlockError: (String) -> Unit,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text(text = state.currentVersion, style = MaterialTheme.typography.bodyMedium)
@@ -189,6 +198,13 @@ private fun SelfUpdateSection(
         }
         state.status?.let { status ->
             Text(text = status, style = MaterialTheme.typography.bodyMedium)
+        }
+        state.signerBlockPackage?.let { packageName ->
+            SignerBlockWarning(
+                packageName = packageName,
+                onDismiss = onDismissSignerBlock,
+                onError = onSignerBlockError,
+            )
         }
     }
 }
@@ -245,6 +261,8 @@ private fun LoggedInScreen(
     selfUpdateBusy: Boolean,
     onCheckAppUpdates: () -> Unit,
     onUpdateApp: (AppUpdateRow) -> Unit,
+    onDismissSignerBlock: () -> Unit,
+    onSignerBlockError: (String) -> Unit,
 ) {
     // This is below SelfUpdateSection in App, including its status line.
     AppUpdatesSection(
@@ -252,6 +270,8 @@ private fun LoggedInScreen(
         selfUpdateBusy = selfUpdateBusy,
         onCheck = onCheckAppUpdates,
         onUpdate = onUpdateApp,
+        onDismissSignerBlock = onDismissSignerBlock,
+        onSignerBlockError = onSignerBlockError,
     )
     // Something is shown here in every state, so the buttons don't jump during a refresh.
     when (account) {
@@ -278,6 +298,8 @@ private fun AppUpdatesSection(
     selfUpdateBusy: Boolean,
     onCheck: () -> Unit,
     onUpdate: (AppUpdateRow) -> Unit,
+    onDismissSignerBlock: () -> Unit,
+    onSignerBlockError: (String) -> Unit,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text(text = "App updates", style = MaterialTheme.typography.titleMedium)
@@ -298,6 +320,13 @@ private fun AppUpdatesSection(
         state.status?.let { status ->
             Text(text = status, style = MaterialTheme.typography.bodyMedium)
         }
+        state.signerBlockPackage?.let { packageName ->
+            SignerBlockWarning(
+                packageName = packageName,
+                onDismiss = onDismissSignerBlock,
+                onError = onSignerBlockError,
+            )
+        }
         state.rows.forEach { row ->
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(text = row.label, style = MaterialTheme.typography.bodyMedium)
@@ -307,6 +336,77 @@ private fun AppUpdatesSection(
                 ) {
                     Text(text = "Update")
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SignerBlockWarning(
+    packageName: String,
+    onDismiss: () -> Unit,
+    onError: (String) -> Unit,
+) {
+    val context = LocalContext.current
+    val packageManager = context.packageManager
+    val appLabel = try {
+        packageManager.getApplicationLabel(
+            packageManager.getApplicationInfo(packageName, 0),
+        ).toString()
+    } catch (_: PackageManager.NameNotFoundException) {
+        packageName
+    }
+    val isDeltaDeck = packageName == context.packageName
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = "Signing key mismatch — update stopped before downloading",
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.error,
+            )
+            Text(
+                text = "\"$appLabel\" is signed by a different key than the update.\n" +
+                    "Android cannot update it in place, so nothing was downloaded or installed and your data is untouched. " +
+                    "To switch, first open the app and back up anything important inside it " +
+                    "(DeltaDeck cannot back up another app's data), then uninstall the old app and install the new one.",
+                style = MaterialTheme.typography.bodyMedium,
+            )
+            if (!isDeltaDeck) {
+                Button(
+                    onClick = {
+                        try {
+                            val intent = packageManager.getLaunchIntentForPackage(packageName)
+                            if (intent == null) {
+                                onError(packageName)
+                            } else {
+                                context.startActivity(intent)
+                            }
+                        } catch (_: ActivityNotFoundException) {
+                            onError(packageName)
+                        }
+                    },
+                ) {
+                    Text(text = "Open installed app")
+                }
+                OutlinedButton(
+                    onClick = {
+                        try {
+                            context.startActivity(
+                                Intent(Intent.ACTION_DELETE, Uri.parse("package:$packageName")),
+                            )
+                        } catch (_: ActivityNotFoundException) {
+                            onError(packageName)
+                        }
+                    },
+                ) {
+                    Text(text = "Uninstall old app…")
+                }
+            }
+            TextButton(onClick = onDismiss) {
+                Text(text = "Dismiss")
             }
         }
     }
