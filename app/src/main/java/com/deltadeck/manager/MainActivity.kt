@@ -386,6 +386,11 @@ private fun AppUpdatesSection(
         state.status?.let { status ->
             Text(text = status, style = MaterialTheme.typography.bodyMedium)
         }
+        state.importConfirmation?.let { confirmation ->
+            if (state.status != confirmation) {
+                Text(text = confirmation, style = MaterialTheme.typography.bodyMedium)
+            }
+        }
         state.signerBlockPackage?.let { packageName ->
             SignerBlockWarning(
                 packageName = packageName,
