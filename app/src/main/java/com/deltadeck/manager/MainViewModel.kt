@@ -26,6 +26,7 @@ private const val RELEASE_MANIFEST_ERROR =
 private const val RELEASE_NOTES_UPDATED = "Release notes updated"
 private const val RELEASE_NOTES_NO_ANSWER =
     "No answer from GitHub. Check the release before you try again."
+private const val LAUNCH_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000L
 
 enum class Screen { LOADING, SETUP, LOGIN, LOGGED_IN }
 
@@ -52,6 +53,7 @@ data class AppUpdateState(
     val pendingApk: ApkImportInfo? = null,
     /** Successful single-ZIP inspection, kept separate from the pipeline status. */
     val importConfirmation: String? = null,
+    val autoCheckEnabled: Boolean = false,
 ) {
     val busy: Boolean
         get() = checking || updatingPackage != null || sourceBusy
@@ -79,6 +81,8 @@ data class UiState(
     val releaseNotes: ReleaseNotesState = ReleaseNotesState(),
     /** The asset whose exact download URL was just copied; cleared after a short delay. */
     val copiedAssetName: String? = null,
+    /** Notification taps reopen the updates section instead of a repository/run detail. */
+    val showAppUpdates: Boolean = false,
 )
 
 sealed interface AccountState {
@@ -169,6 +173,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     customIndexInput = customIndex,
                     customIndexUrl = customIndex,
                     savedSources = savedSources,
+                    autoCheckEnabled = settings.autoCheckEnabled(),
                 )
                 val screen = when {
                     settings.token() != null -> Screen.LOGGED_IN
@@ -262,6 +267,66 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /** Runs the same manifest-only check at launch when the last success is stale. */
+    fun onStart() {
+        if (appUpdateState.busy || updateState.busy) return
+        viewModelScope.launch {
+            try {
+                val lastSuccess = settings.lastCheckSuccessMs()
+                val stale = lastSuccess == 0L ||
+                    System.currentTimeMillis() - lastSuccess > LAUNCH_CHECK_INTERVAL_MS
+                if (stale) checkAppUpdates(revealUpdates = true)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                appUpdateState = appUpdateState.copy(status = Updater.TEXT_GENERIC_ERROR)
+            }
+        }
+    }
+
+    /** Opens the updates destination and performs the normal manual source check. */
+    fun openAppUpdates() {
+        ui = ui.copy(showAppUpdates = true, openRepo = null, openRun = null)
+        checkAppUpdates()
+    }
+
+    fun closeAppUpdates() {
+        ui = ui.copy(showAppUpdates = false)
+    }
+
+    fun setAutoCheckEnabled(enabled: Boolean) {
+        appUpdateState = appUpdateState.copy(
+            autoCheckEnabled = enabled,
+            status = if (enabled) "Auto-check enabled" else "Auto-check disabled",
+        )
+        viewModelScope.launch {
+            try {
+                settings.saveAutoCheckEnabled(enabled)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                appUpdateState = appUpdateState.copy(status = Updater.TEXT_GENERIC_ERROR)
+            }
+        }
+    }
+
+    /** A denied runtime permission leaves the opt-in toggle off and explains why. */
+    fun autoCheckPermissionDenied() {
+        appUpdateState = appUpdateState.copy(
+            autoCheckEnabled = false,
+            status = "Notification permission denied. Auto-check remains off.",
+        )
+        viewModelScope.launch {
+            try {
+                settings.saveAutoCheckEnabled(false)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // The toggle is already off; there is no permission prompt to retry here.
+            }
+        }
+    }
+
     /** Recomputes matching after the installer returns; this never starts an update by itself. */
     fun onResume() {
         if (!refreshAppUpdatesOnResume || appUpdateState.busy || updateState.busy) return
@@ -271,6 +336,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     /** Fetches central/custom and saved sources, then merges installed targets by package. */
     fun checkAppUpdates() {
+        checkAppUpdates(revealUpdates = false)
+    }
+
+    private fun checkAppUpdates(revealUpdates: Boolean) {
         if (appUpdateState.busy || updateState.busy) return
         clearSignerBlocks()
         sourceJob?.cancel()
@@ -288,6 +357,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val savedSources = settings.savedLinkSources()
                 val result = updater.loadAppUpdatesWithSources(customIndex, savedSources)
                 if (generation != appUpdateGeneration) return@launch
+                if (revealUpdates && result.rows.isNotEmpty()) {
+                    ui = ui.copy(showAppUpdates = true, openRepo = null, openRun = null)
+                }
                 appUpdateState = appUpdateState.copy(
                     rows = result.rows,
                     savedSourcePackages = result.savedSourcePackages,
@@ -704,6 +776,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         ui = ui.copy(
             openRepo = repo,
             openRun = null,
+            showAppUpdates = false,
             runDetail = RunDetailState.Idle,
             releaseNotes = ReleaseNotesState(),
             copiedAssetName = null,
@@ -895,7 +968,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     /** Opens only the run detail; the repository detail stays loaded for Back. */
     fun openRun(run: GitHubRun) {
-        ui = ui.copy(openRun = run, runDetail = RunDetailState.Loading)
+        ui = ui.copy(openRun = run, showAppUpdates = false, runDetail = RunDetailState.Loading)
         refreshRun()
     }
 
