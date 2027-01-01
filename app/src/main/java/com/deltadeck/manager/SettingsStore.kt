@@ -9,6 +9,11 @@ import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+
+/** A publisher link that the user has explicitly asked DeltaDeck to keep watching. */
+data class SavedLinkSource(val url: String, val label: String)
 
 private val Context.settingsDataStore: DataStore<Preferences> by preferencesDataStore(name = "settings")
 
@@ -36,8 +41,58 @@ class SettingsStore(context: Context) {
         dataStore.edit { it.remove(ENCRYPTED_TOKEN) }
     }
 
+    /** Optional owner-hosted index; blank means the frozen central index. */
+    suspend fun customIndexUrl(): String =
+        dataStore.data.first()[CUSTOM_INDEX_URL].orEmpty()
+
+    suspend fun saveCustomIndexUrl(url: String) {
+        dataStore.edit { it[CUSTOM_INDEX_URL] = url.trim() }
+    }
+
+    suspend fun clearCustomIndexUrl() {
+        dataStore.edit { it.remove(CUSTOM_INDEX_URL) }
+    }
+
+    /** Saved sources are plain, user-visible URLs, never the encrypted GitHub token. */
+    suspend fun savedLinkSources(): List<SavedLinkSource> {
+        val raw = dataStore.data.first()[SAVED_LINK_SOURCES] ?: return emptyList()
+        return try {
+            val array = JSONArray(raw)
+            buildList {
+                for (index in 0 until array.length()) {
+                    val item = array.optJSONObject(index) ?: continue
+                    val url = item.optString("url").trim()
+                    if (url.isNotEmpty()) {
+                        add(
+                            SavedLinkSource(
+                                url = url,
+                                label = item.optString("label").ifBlank { url },
+                            )
+                        )
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    suspend fun saveSavedLinkSources(sources: List<SavedLinkSource>) {
+        val array = JSONArray()
+        sources.forEach { source ->
+            array.put(
+                JSONObject()
+                    .put("url", source.url)
+                    .put("label", source.label),
+            )
+        }
+        dataStore.edit { it[SAVED_LINK_SOURCES] = array.toString() }
+    }
+
     private companion object {
         val CLIENT_ID = stringPreferencesKey("client_id")
         val ENCRYPTED_TOKEN = stringPreferencesKey("encrypted_token")
+        val CUSTOM_INDEX_URL = stringPreferencesKey("custom_index_url")
+        val SAVED_LINK_SOURCES = stringPreferencesKey("saved_link_sources")
     }
 }

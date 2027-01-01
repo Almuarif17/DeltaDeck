@@ -7,7 +7,9 @@ import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import androidx.compose.foundation.ScrollState
@@ -128,6 +130,8 @@ private fun App(viewModel: MainViewModel, openPage: (String) -> Unit) {
             onCancelEditNotes = viewModel::cancelEditNotes,
             onSaveNotes = viewModel::saveReleaseNotes,
             onNotesChange = viewModel::updateReleaseNotes,
+            onUpdateOwnRepo = viewModel::updateOwnRepo,
+            error = ui.error,
         )
         return
     }
@@ -168,6 +172,19 @@ private fun App(viewModel: MainViewModel, openPage: (String) -> Unit) {
                     onUpdateApp = viewModel::updateApp,
                     onDismissSignerBlock = viewModel::dismissSignerBlock,
                     onSignerBlockError = viewModel::showSignerBlockError,
+                    onLinkInputChange = viewModel::updateLinkInput,
+                    onUpdateFromLink = viewModel::updateFromLink,
+                    onAddLink = viewModel::addLink,
+                    onRemoveSavedSource = viewModel::removeSavedSource,
+                    onCustomIndexInputChange = viewModel::updateCustomIndexInput,
+                    onSaveCustomIndex = viewModel::saveCustomIndex,
+                    onClearCustomIndex = viewModel::clearCustomIndex,
+                    onImportPackage = viewModel::importPackage,
+                    onDownloadPendingImport = viewModel::downloadPendingImport,
+                    onImportPatch = viewModel::importPatch,
+                    onImportApk = viewModel::importApk,
+                    onConfirmApkImport = viewModel::confirmApkImport,
+                    onCancelApkImport = viewModel::cancelApkImport,
                 )
             }
             ui.error?.let { Text(text = it, color = MaterialTheme.colorScheme.error) }
@@ -263,6 +280,19 @@ private fun LoggedInScreen(
     onUpdateApp: (AppUpdateRow) -> Unit,
     onDismissSignerBlock: () -> Unit,
     onSignerBlockError: (String) -> Unit,
+    onLinkInputChange: (String) -> Unit,
+    onUpdateFromLink: () -> Unit,
+    onAddLink: () -> Unit,
+    onRemoveSavedSource: (SavedLinkSource) -> Unit,
+    onCustomIndexInputChange: (String) -> Unit,
+    onSaveCustomIndex: () -> Unit,
+    onClearCustomIndex: () -> Unit,
+    onImportPackage: (Uri) -> Unit,
+    onDownloadPendingImport: () -> Unit,
+    onImportPatch: (Uri) -> Unit,
+    onImportApk: (Uri) -> Unit,
+    onConfirmApkImport: () -> Unit,
+    onCancelApkImport: () -> Unit,
 ) {
     // This is below SelfUpdateSection in App, including its status line.
     AppUpdatesSection(
@@ -272,6 +302,19 @@ private fun LoggedInScreen(
         onUpdate = onUpdateApp,
         onDismissSignerBlock = onDismissSignerBlock,
         onSignerBlockError = onSignerBlockError,
+        onLinkInputChange = onLinkInputChange,
+        onUpdateFromLink = onUpdateFromLink,
+        onAddLink = onAddLink,
+        onRemoveSavedSource = onRemoveSavedSource,
+        onCustomIndexInputChange = onCustomIndexInputChange,
+        onSaveCustomIndex = onSaveCustomIndex,
+        onClearCustomIndex = onClearCustomIndex,
+        onImportPackage = onImportPackage,
+        onDownloadPendingImport = onDownloadPendingImport,
+        onImportPatch = onImportPatch,
+        onImportApk = onImportApk,
+        onConfirmApkImport = onConfirmApkImport,
+        onCancelApkImport = onCancelApkImport,
     )
     // Something is shown here in every state, so the buttons don't jump during a refresh.
     when (account) {
@@ -300,17 +343,40 @@ private fun AppUpdatesSection(
     onUpdate: (AppUpdateRow) -> Unit,
     onDismissSignerBlock: () -> Unit,
     onSignerBlockError: (String) -> Unit,
+    onLinkInputChange: (String) -> Unit,
+    onUpdateFromLink: () -> Unit,
+    onAddLink: () -> Unit,
+    onRemoveSavedSource: (SavedLinkSource) -> Unit,
+    onCustomIndexInputChange: (String) -> Unit,
+    onSaveCustomIndex: () -> Unit,
+    onClearCustomIndex: () -> Unit,
+    onImportPackage: (Uri) -> Unit,
+    onDownloadPendingImport: () -> Unit,
+    onImportPatch: (Uri) -> Unit,
+    onImportApk: (Uri) -> Unit,
+    onConfirmApkImport: () -> Unit,
+    onCancelApkImport: () -> Unit,
 ) {
+    val packageLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) onImportPackage(uri)
+    }
+    val jsonLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) onImportPackage(uri)
+    }
+    val patchLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) onImportPatch(uri)
+    }
+    val apkLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) onImportApk(uri)
+    }
+    val enabled = !state.busy && !selfUpdateBusy
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text(text = "App updates", style = MaterialTheme.typography.titleMedium)
         Row(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Button(
-                onClick = onCheck,
-                enabled = !state.busy && !selfUpdateBusy,
-            ) {
+            Button(onClick = onCheck, enabled = enabled) {
                 Text(text = "Check app updates")
             }
             if (state.busy) {
@@ -327,19 +393,142 @@ private fun AppUpdatesSection(
                 onError = onSignerBlockError,
             )
         }
+
+        OutlinedTextField(
+            value = state.linkInput,
+            onValueChange = onLinkInputChange,
+            modifier = Modifier.fillMaxWidth(),
+            label = { Text(text = "Update from link or saved source") },
+            enabled = enabled,
+            singleLine = true,
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(onClick = onUpdateFromLink, enabled = enabled) {
+                Text(text = "Update from link")
+            }
+            OutlinedButton(onClick = onAddLink, enabled = enabled) {
+                Text(text = "Save link")
+            }
+        }
+        Text(
+            text = "Only load links or packages from publishers you trust. DeltaDeck verifies the signing key and file hashes, not the publisher's intentions.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        Text(text = "Saved links", style = MaterialTheme.typography.titleSmall)
+        if (state.savedSources.isEmpty()) {
+            Text(text = "None saved yet.", style = MaterialTheme.typography.bodyMedium)
+        }
+        state.savedSources.forEach { source ->
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(text = source.label, style = MaterialTheme.typography.bodyMedium)
+                Text(text = savedSourceTail(source.url), style = MaterialTheme.typography.bodySmall)
+                TextButton(onClick = { onRemoveSavedSource(source) }, enabled = enabled) {
+                    Text(text = "Remove")
+                }
+            }
+        }
+
+        OutlinedTextField(
+            value = state.customIndexInput,
+            onValueChange = onCustomIndexInputChange,
+            modifier = Modifier.fillMaxWidth(),
+            label = { Text(text = "Custom index URL (optional)") },
+            enabled = enabled,
+            singleLine = true,
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(onClick = onSaveCustomIndex, enabled = enabled) { Text(text = "Save") }
+            TextButton(onClick = onClearCustomIndex, enabled = enabled) { Text(text = "Clear") }
+        }
+
+        Text(text = "Import", style = MaterialTheme.typography.titleSmall)
+        Button(
+            onClick = { packageLauncher.launch(arrayOf("*/*")) },
+            enabled = enabled,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text(text = "Import update package… (ZIP)")
+        }
+        OutlinedButton(
+            onClick = { jsonLauncher.launch(arrayOf("application/json")) },
+            enabled = enabled,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text(text = "Import update.json…")
+        }
+        OutlinedButton(
+            onClick = { apkLauncher.launch(arrayOf("application/vnd.android.package-archive")) },
+            enabled = enabled,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text(text = "Import APK file…")
+        }
+
+        state.pendingImport?.let { pending ->
+            val manifest = pending.manifest
+            val current = pending.currentVersionName?.let { "$it (${pending.currentVersionCode})" }
+                ?: "not installed"
+            Text(
+                text = "Imported target: $current -> ${manifest.versionName} (${manifest.versionCode})",
+                style = MaterialTheme.typography.bodyMedium,
+            )
+            if (!pending.singleFilePackage) {
+                Button(onClick = onDownloadPendingImport, enabled = enabled) {
+                    Text(text = "Download patch & update")
+                }
+                OutlinedButton(
+                    onClick = { patchLauncher.launch(arrayOf("*/*")) },
+                    enabled = enabled,
+                ) {
+                    Text(text = "Choose patch file…")
+                }
+            }
+        }
+        state.pendingApk?.let { apk ->
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(text = "APK ready to confirm", style = MaterialTheme.typography.titleMedium)
+                    Text(text = "Package: ${apk.packageName}")
+                    Text(text = "Version: ${apk.versionName} (${apk.versionCode})")
+                    Text(text = "Signer SHA-256: ${apk.signerSha256 ?: "unavailable"}")
+                    if (!apk.hasSignerReference) {
+                        Text(text = "No installed app or imported manifest signer is available to verify.")
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = onConfirmApkImport,
+                            enabled = enabled && apk.signerMatches,
+                        ) {
+                            Text(text = "Confirm install")
+                        }
+                        OutlinedButton(onClick = onCancelApkImport, enabled = enabled) {
+                            Text(text = "Cancel")
+                        }
+                    }
+                }
+            }
+        }
+
         state.rows.forEach { row ->
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(text = row.label, style = MaterialTheme.typography.bodyMedium)
-                Button(
-                    onClick = { onUpdate(row) },
-                    enabled = !state.busy && !selfUpdateBusy,
-                ) {
+                val sourceTag = if (state.savedSourcePackages.containsKey(row.entry.packageName)) {
+                    " · via your link"
+                } else {
+                    ""
+                }
+                Text(text = row.label + sourceTag, style = MaterialTheme.typography.bodyMedium)
+                Button(onClick = { onUpdate(row) }, enabled = enabled) {
                     Text(text = "Update")
                 }
             }
         }
     }
 }
+
+private fun savedSourceTail(url: String): String = url.substringAfterLast('/').ifBlank { url }
 
 @Composable
 private fun SignerBlockWarning(
@@ -448,6 +637,8 @@ private fun DetailScreen(
     onCancelEditNotes: () -> Unit = {},
     onSaveNotes: () -> Unit = {},
     onNotesChange: (String) -> Unit = {},
+    onUpdateOwnRepo: () -> Unit = {},
+    error: String? = null,
 ) {
     // The phone's own back gesture also returns to the list instead of closing the app.
     BackHandler(onBack = onBack)
@@ -498,6 +689,9 @@ private fun DetailScreen(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Text(text = repo.fullName, style = MaterialTheme.typography.titleLarge)
+                error?.let { message ->
+                    Text(text = message, color = MaterialTheme.colorScheme.error)
+                }
                 when (detail) {
                     DetailState.Loading -> Text(text = "Loading...")
                     is DetailState.Failed -> Text(text = detail.message, color = MaterialTheme.colorScheme.error)
@@ -514,6 +708,15 @@ private fun DetailScreen(
                                 onCopyAsset = onCopyAsset,
                                 onEditNotes = onEditNotes,
                             )
+                        }
+                        if (detail.privateRepoUpdate) {
+                            OutlinedButton(onClick = onUpdateOwnRepo) {
+                                Text(text = "private release — use Import")
+                            }
+                        } else if (detail.ownRepoUpdateAvailable) {
+                            Button(onClick = onUpdateOwnRepo) {
+                                Text(text = "Update app")
+                            }
                         }
                         Text(text = "Recent runs", style = MaterialTheme.typography.titleMedium)
                         if (detail.runs.isEmpty()) Text(text = "No workflow runs yet")

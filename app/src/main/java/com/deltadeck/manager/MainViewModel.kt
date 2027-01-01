@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.net.Uri
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -41,9 +42,17 @@ data class AppUpdateState(
     val checking: Boolean = false,
     val updatingPackage: String? = null,
     val signerBlockPackage: String? = null,
+    val linkInput: String = "",
+    val savedSources: List<SavedLinkSource> = emptyList(),
+    val savedSourcePackages: Map<String, String> = emptyMap(),
+    val customIndexInput: String = "",
+    val customIndexUrl: String = "",
+    val sourceBusy: Boolean = false,
+    val pendingImport: ImportedPackageSelection? = null,
+    val pendingApk: ApkImportInfo? = null,
 ) {
     val busy: Boolean
-        get() = checking || updatingPackage != null
+        get() = checking || updatingPackage != null || sourceBusy
 }
 
 data class UiState(
@@ -91,6 +100,10 @@ sealed interface DetailState {
         val manifestCode: Long? = null,
         /** Null when update.json is missing, unreadable, or has no usable sizes. */
         val releaseSavings: ReleaseSavings? = null,
+        /** Public own-repo update is offered only for an installed older target. */
+        val ownRepoUpdateAvailable: Boolean = false,
+        /** Private assets are never fetched by the unauthenticated updater. */
+        val privateRepoUpdate: Boolean = false,
     ) : DetailState
 }
 
@@ -122,8 +135,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var runJob: Job? = null
     private var runGeneration = 0L
     private var appUpdateJob: Job? = null
+    private var sourceJob: Job? = null
     private var appUpdateGeneration = 0L
     private var refreshAppUpdatesOnResume = false
+    private var importedManifest: UpdateManifest? = null
+    private var ownRepoManifest: UpdateManifest? = null
+    private var ownRepoManifestUrl: String? = null
 
     var ui by mutableStateOf(UiState())
         private set
@@ -144,6 +161,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             ui = try {
                 val clientId = settings.clientId()
+                val customIndex = settings.customIndexUrl()
+                val savedSources = settings.savedLinkSources()
+                appUpdateState = appUpdateState.copy(
+                    customIndexInput = customIndex,
+                    customIndexUrl = customIndex,
+                    savedSources = savedSources,
+                )
                 val screen = when {
                     settings.token() != null -> Screen.LOGGED_IN
                     clientId.isNotEmpty() -> Screen.LOGIN
@@ -243,24 +267,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         checkAppUpdates()
     }
 
-    /** Fetches the public index and lists only installed targets with a newer version code. */
+    /** Fetches central/custom and saved sources, then merges installed targets by package. */
     fun checkAppUpdates() {
         if (appUpdateState.busy || updateState.busy) return
         clearSignerBlocks()
+        sourceJob?.cancel()
         val generation = ++appUpdateGeneration
         appUpdateJob?.cancel()
         appUpdateState = appUpdateState.copy(
             checking = true,
+            sourceBusy = false,
             status = Updater.TEXT_CHECKING_APPS,
         )
         appUpdateJob = viewModelScope.launch {
             try {
-                val rows = updater.loadAppUpdates()
+                val customIndex = settings.customIndexUrl()
+                val savedSources = settings.savedLinkSources()
+                val result = updater.loadAppUpdatesWithSources(customIndex, savedSources)
                 if (generation != appUpdateGeneration) return@launch
                 appUpdateState = appUpdateState.copy(
-                    rows = rows,
+                    rows = result.rows,
+                    savedSourcePackages = result.savedSourcePackages,
+                    savedSources = savedSources,
+                    customIndexInput = customIndex,
+                    customIndexUrl = customIndex,
                     checking = false,
-                    status = if (rows.isEmpty()) Updater.TEXT_ALL_APPS_UP_TO_DATE else null,
+                    status = if (result.rows.isEmpty()) Updater.TEXT_ALL_APPS_UP_TO_DATE else null,
                 )
             } catch (e: CancellationException) {
                 throw e
@@ -305,6 +337,310 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 appUpdateState = appUpdateState.copy(updatingPackage = null)
             }
         }
+    }
+
+    fun updateLinkInput(value: String) {
+        if (!appUpdateState.busy) appUpdateState = appUpdateState.copy(linkInput = value)
+    }
+
+    fun updateCustomIndexInput(value: String) {
+        if (!appUpdateState.busy) appUpdateState = appUpdateState.copy(customIndexInput = value)
+    }
+
+    /** Resolves once, then persists only a valid manifest or index source. */
+    fun addLink() {
+        if (appUpdateState.busy || updateState.busy) return
+        val normalized = Updater.normalizeManifestUrl(appUpdateState.linkInput)
+            ?: run {
+                appUpdateState = appUpdateState.copy(status = Updater.TEXT_GENERIC_ERROR)
+                return
+            }
+        startSourceOperation("Resolving link...") {
+            val resolution = updater.resolveLink(normalized)
+            val source = SavedLinkSource(resolution.url, resolution.label)
+            val sources = appUpdateState.savedSources.filterNot { it.url == source.url } + source
+            settings.saveSavedLinkSources(sources)
+            appUpdateState = appUpdateState.copy(
+                savedSources = sources,
+                linkInput = "",
+                status = "Saved link: ${source.label}",
+            )
+        }
+    }
+
+    fun removeSavedSource(source: SavedLinkSource) {
+        if (appUpdateState.busy || updateState.busy) return
+        startSourceOperation("Removing link...") {
+            val sources = appUpdateState.savedSources.filterNot { it.url == source.url }
+            val removedPackages = appUpdateState.savedSourcePackages.filterValues {
+                it == source.url
+            }.keys
+            settings.saveSavedLinkSources(sources)
+            appUpdateState = appUpdateState.copy(
+                rows = appUpdateState.rows.filterNot { it.entry.packageName in removedPackages },
+                savedSources = sources,
+                savedSourcePackages = appUpdateState.savedSourcePackages.filterNot {
+                    it.value == source.url
+                },
+                status = "Link removed",
+            )
+        }
+    }
+
+    fun saveCustomIndex() {
+        if (appUpdateState.busy || updateState.busy) return
+        val value = appUpdateState.customIndexInput.trim()
+        if (value.isEmpty()) {
+            clearCustomIndex()
+            return
+        }
+        val normalized = Updater.normalizeIndexUrl(value) ?: run {
+            appUpdateState = appUpdateState.copy(status = Updater.TEXT_GENERIC_ERROR)
+            return
+        }
+        startSourceOperation("Saving custom index...") {
+            settings.saveCustomIndexUrl(normalized)
+            appUpdateState = appUpdateState.copy(
+                customIndexInput = normalized,
+                customIndexUrl = normalized,
+                status = "Custom index saved",
+            )
+        }
+    }
+
+    fun clearCustomIndex() {
+        if (appUpdateState.busy || updateState.busy) return
+        startSourceOperation("Clearing custom index...") {
+            settings.clearCustomIndexUrl()
+            appUpdateState = appUpdateState.copy(
+                customIndexInput = "",
+                customIndexUrl = "",
+                status = "Custom index cleared",
+            )
+        }
+    }
+
+    fun updateFromLink() {
+        if (appUpdateState.busy || updateState.busy) return
+        val input = appUpdateState.linkInput
+        if (Updater.normalizeManifestUrl(input) == null) {
+            appUpdateState = appUpdateState.copy(status = Updater.TEXT_GENERIC_ERROR)
+            return
+        }
+        startAppUpdate("link") {
+            updater.updateFromLink(
+                input = input,
+                onStatus = { appStatus(it) },
+                onInstallerLaunch = { appInstallerLaunched() },
+                onSignerBlock = { appSignerBlock(it) },
+            )
+        }
+    }
+
+    /** The same SAF entry point handles the primary ZIP and the JSON fallback. */
+    fun importPackage(uri: Uri) {
+        if (appUpdateState.busy || updateState.busy) return
+        var loadedSelection: ImportedPackageSelection? = null
+        startSourceOperation(
+            status = "Reading update package...",
+            block = {
+                val selection = updater.inspectImportedPackage(uri)
+                loadedSelection = selection
+                importedManifest = selection.manifest
+                appUpdateState = appUpdateState.copy(
+                    pendingImport = selection,
+                    status = importStatus(selection),
+                )
+            },
+            onComplete = {
+                val selection = loadedSelection
+                if (selection != null && selection.singleFilePackage) {
+                    startPendingImport(selection, null)
+                }
+            },
+            onError = { error -> error.message ?: Updater.TEXT_GENERIC_ERROR },
+        )
+    }
+
+    fun downloadPendingImport() {
+        val selection = appUpdateState.pendingImport ?: return
+        startPendingImport(selection, null)
+    }
+
+    fun importPatch(uri: Uri) {
+        val selection = appUpdateState.pendingImport ?: return
+        startPendingImport(selection, uri)
+    }
+
+    private fun startPendingImport(selection: ImportedPackageSelection, patchUri: Uri?) {
+        if (appUpdateState.busy || updateState.busy) return
+        startAppUpdate(selection.manifest.packageName) {
+            val patches = if (patchUri != null) {
+                listOf(updater.copyImportedPatch(patchUri))
+            } else {
+                selection.patchFiles
+            }
+            updater.updateResolvedManifest(
+                manifest = selection.manifest,
+                localPatchFiles = patches,
+                localFullApkFile = selection.fullApkFile,
+                onStatus = { appStatus(it) },
+                onInstallerLaunch = { appInstallerLaunched() },
+                onSignerBlock = { appSignerBlock(it) },
+            )
+            appUpdateState = appUpdateState.copy(pendingImport = null)
+        }
+    }
+
+    private fun importStatus(selection: ImportedPackageSelection): String {
+        val current = selection.currentVersionName?.let {
+            "$it (${selection.currentVersionCode})"
+        } ?: "not installed"
+        return "Imported ${selection.manifest.packageName}: $current -> " +
+            "${selection.manifest.versionName} (${selection.manifest.versionCode})"
+    }
+
+    /** Bare APK inspection is always followed by an explicit confirmation, never auto-install. */
+    fun importApk(uri: Uri) {
+        if (appUpdateState.busy || updateState.busy) return
+        startSourceOperation(
+            status = "Reading APK...",
+            block = {
+                val candidate = updater.inspectApk(uri, importedManifest)
+                appUpdateState.pendingApk?.file?.delete()
+                val status = when {
+                    !candidate.hasSignerReference ->
+                        "APK cannot be verified without an installed app or imported manifest signer"
+                    !candidate.signerMatches -> Updater.TEXT_SIGNER
+                    else -> "APK ready — confirm install"
+                }
+                appUpdateState = appUpdateState.copy(
+                    pendingApk = candidate,
+                    status = status,
+                    signerBlockPackage = if (candidate.hasSignerReference && !candidate.signerMatches) {
+                        candidate.packageName
+                    } else {
+                        null
+                    },
+                )
+            },
+            onError = { error -> error.message ?: Updater.TEXT_GENERIC_ERROR },
+        )
+    }
+
+    fun confirmApkImport() {
+        val candidate = appUpdateState.pendingApk ?: return
+        if (!candidate.signerMatches) {
+            appUpdateState = appUpdateState.copy(
+                status = if (candidate.hasSignerReference) {
+                    Updater.TEXT_SIGNER
+                } else {
+                    "APK cannot be verified without an installed app or imported manifest signer"
+                },
+            )
+            return
+        }
+        startAppUpdate(candidate.packageName) {
+            updater.installImportedApk(
+                info = candidate,
+                manifest = importedManifest,
+                onStatus = { appStatus(it) },
+                onInstallerLaunch = { appInstallerLaunched() },
+                onSignerBlock = { appSignerBlock(it) },
+            )
+            appUpdateState = appUpdateState.copy(pendingApk = null)
+        }
+    }
+
+    fun cancelApkImport() {
+        appUpdateState.pendingApk?.file?.delete()
+        clearSignerBlocks()
+        appUpdateState = appUpdateState.copy(pendingApk = null, status = null)
+    }
+
+    /** Public own-repo updates use the already resolved public asset; private assets use Import. */
+    fun updateOwnRepo() {
+        val loaded = ui.detail as? DetailState.Loaded ?: return
+        if (loaded.privateRepoUpdate) {
+            showError("private release — use Import")
+            return
+        }
+        val manifest = ownRepoManifest ?: run {
+            showError(Updater.TEXT_GENERIC_ERROR)
+            return
+        }
+        val url = ownRepoManifestUrl ?: run {
+            showError(Updater.TEXT_GENERIC_ERROR)
+            return
+        }
+        startAppUpdate(manifest.packageName) {
+            updater.updateResolvedManifest(
+                manifest = manifest,
+                manifestUrl = url,
+                onStatus = { appStatus(it) },
+                onInstallerLaunch = { appInstallerLaunched() },
+                onSignerBlock = { appSignerBlock(it) },
+            )
+        }
+    }
+
+    private fun startAppUpdate(packageName: String, block: suspend () -> Unit) {
+        if (appUpdateState.busy || updateState.busy) return
+        clearSignerBlocks()
+        refreshAppUpdatesOnResume = false
+        appUpdateState = appUpdateState.copy(
+            updatingPackage = packageName,
+            status = Updater.TEXT_CHECKING,
+        )
+        appUpdateJob = viewModelScope.launch {
+            try {
+                block()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                appStatus(Updater.TEXT_GENERIC_ERROR)
+            } finally {
+                appUpdateState = appUpdateState.copy(updatingPackage = null)
+            }
+        }
+    }
+
+    private fun startSourceOperation(
+        status: String,
+        onComplete: () -> Unit = {},
+        onError: (Exception) -> String = { Updater.TEXT_GENERIC_ERROR },
+        block: suspend () -> Unit,
+    ) {
+        if (appUpdateState.busy || updateState.busy) return
+        sourceJob?.cancel()
+        appUpdateState = appUpdateState.copy(sourceBusy = true, status = status)
+        sourceJob = viewModelScope.launch {
+            var completed = false
+            try {
+                block()
+                completed = true
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                appStatus(onError(e))
+            } finally {
+                appUpdateState = appUpdateState.copy(sourceBusy = false)
+                // A failed or cancelled inspection must never trigger its auto-update callback.
+                if (completed) onComplete()
+            }
+        }
+    }
+
+    private fun appStatus(status: String) {
+        appUpdateState = appUpdateState.copy(status = status)
+    }
+
+    private fun appSignerBlock(packageName: String) {
+        appUpdateState = appUpdateState.copy(signerBlockPackage = packageName)
+    }
+
+    private fun appInstallerLaunched() {
+        refreshAppUpdatesOnResume = true
     }
 
     fun dismissSignerBlock() {
@@ -361,6 +697,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val repo = ui.openRepo ?: return
         if (ui.releaseNotes.sending) return
         detailJob?.cancel()
+        ownRepoManifest = null
+        ownRepoManifestUrl = null
         ui = ui.copy(
             detail = DetailState.Loading,
             trigger = if (ui.trigger == TriggerState.Sending) ui.trigger else TriggerState.Idle,
@@ -369,9 +707,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             copiedAssetName = null,
         )
         detailJob = viewModelScope.launch {
+            var ownManifest: UpdateManifest? = null
+            var ownManifestUrl: String? = null
+            var privateUpdate = false
             val detail = withToken<DetailState>(DetailState::Failed) { token ->
                 val release = api.latestRelease(token, repo.fullName)
                 val manifest = release?.let { api.manifestDataOrNull(token, it) }
+                if (repo.isPrivate) {
+                    privateUpdate = release?.assets?.any { it.name == "update.json" } == true ||
+                        manifest != null
+                } else if (release != null) {
+                    val url = release.assets.firstOrNull { it.name == "update.json" }
+                        ?.browserDownloadUrl
+                    if (url != null) {
+                        try {
+                            // This path is deliberately unauthenticated, like every Updater request.
+                            ownManifest = updater.readManifestUrl(url)
+                            ownManifestUrl = url
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            // The existing detail metadata remains usable without an update button.
+                        }
+                    }
+                }
+                val installedCode = ownManifest?.let { updater.installedVersionOrNull(it.packageName) }
+                val ownUpdateAvailable = ownManifest?.let { target ->
+                    installedCode != null && installedCode < target.versionCode
+                } == true
                 DetailState.Loaded(
                     release = release,
                     runs = api.recentRuns(token, repo.fullName),
@@ -379,7 +742,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     workflows = api.workflows(token, repo.fullName),
                     manifestCode = manifest?.versionCode,
                     releaseSavings = manifest?.savings,
+                    ownRepoUpdateAvailable = ownUpdateAvailable,
+                    privateRepoUpdate = privateUpdate,
                 )
+            }
+            if (ui.openRepo?.fullName == repo.fullName) {
+                ownRepoManifest = ownManifest
+                ownRepoManifestUrl = ownManifestUrl
             }
             val loaded = detail as? DetailState.Loaded
             val releaseTag = if (ui.releaseTag.sending) {
