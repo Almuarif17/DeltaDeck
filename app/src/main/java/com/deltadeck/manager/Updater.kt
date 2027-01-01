@@ -22,6 +22,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
+import okhttp3.ResponseBody
 import org.json.JSONObject
 
 /** The result of resolving a link without downloading any patch or APK. */
@@ -449,6 +451,16 @@ class Updater(
                     ?.signerCertSha256
                     ?.takeIf { it.isNotBlank() }
                 val expectedSigner = installedSigner ?: manifestSigner
+                val signerMatches = if (archiveSigner == null) {
+                    false
+                } else if (expectedSigner != null) {
+                    archiveSigner.equals(expectedSigner, ignoreCase = true)
+                } else {
+                    // A fresh install has no installed key to compare. A readable archive
+                    // signer allows the explicit confirmation path; installImportedApk
+                    // still re-reads and verifies the archive before opening the installer.
+                    installedInfo == null
+                }
                 ApkImportInfo(
                     file = file,
                     packageName = packageName,
@@ -458,8 +470,7 @@ class Updater(
                     expectedSignerSha256 = expectedSigner,
                     installed = installedInfo != null,
                     hasSignerReference = expectedSigner != null,
-                    signerMatches = archiveSigner != null && expectedSigner != null &&
-                        archiveSigner.equals(expectedSigner, ignoreCase = true),
+                    signerMatches = signerMatches,
                 )
             } catch (t: Throwable) {
                 file.delete()
@@ -1221,13 +1232,21 @@ class Updater(
         return httpGetBytes(url).toString(Charsets.UTF_8)
     }
 
-    private fun httpGetBytes(url: String, maxBytes: Long? = null): ByteArray {
+    private fun httpGetBytes(
+        url: String,
+        maxBytes: Long? = null,
+        allowDriveRetry: Boolean = true,
+    ): ByteArray {
         requireHttps(url)
         // No Authorization header: this updater never uses the stored GitHub token.
         val request = Request.Builder().url(url).get().build()
         client.newCall(request).execute().use { response ->
             if (!response.isSuccessful) throw IOException("HTTP ${response.code}")
             val body = response.body ?: throw IOException("empty response")
+            val retryUrl = driveConfirmRetryUrl(url, response, body, allowDriveRetry)
+            if (retryUrl != null) {
+                return httpGetBytes(retryUrl, maxBytes, allowDriveRetry = false)
+            }
             val cap = maxBytes ?: Long.MAX_VALUE
             if (body.contentLength() > cap) {
                 throw IOException("download exceeds size cap")
@@ -1271,24 +1290,9 @@ class Updater(
         client.newCall(request).execute().use { response ->
             if (!response.isSuccessful) throw IOException("HTTP ${response.code}")
             val body = response.body ?: throw IOException("empty response")
-            val host = try {
-                URI(url).host.orEmpty()
-            } catch (_: Exception) {
-                ""
-            }
-            val isDrive = host == "drive.google.com" || host.endsWith(".drive.google.com")
-            val isHtml = response.header("Content-Type")?.contains("text/html", ignoreCase = true) == true
-            if (isDrive && isHtml) {
-                val html = body.byteStream().use { input ->
-                    readCappedBytes(input, 256 * 1024).toString(Charsets.UTF_8)
-                }
-                val token = driveConfirmToken(html, response.headers.values("Set-Cookie"))
-                if (allowDriveRetry && token != null) {
-                    val separator = if (URI(url).rawQuery == null) "?" else "&"
-                    val retryUrl = url + separator + "confirm=" + URLEncoder.encode(token, "UTF-8")
-                    return downloadToFile(retryUrl, dest, maxBytes, allowDriveRetry = false)
-                }
-                throw IOException("Google Drive refused direct download — import the file instead")
+            val retryUrl = driveConfirmRetryUrl(url, response, body, allowDriveRetry)
+            if (retryUrl != null) {
+                return downloadToFile(retryUrl, dest, maxBytes, allowDriveRetry = false)
             }
             if (body.contentLength() == 0L) throw IOException("empty response")
             if (body.contentLength() > maxBytes) {
@@ -1313,6 +1317,34 @@ class Updater(
             if (total == 0L) throw IOException("empty response")
             return total
         }
+    }
+
+    /** Handles a Drive interstitial once for both byte-array and streaming downloads. */
+    private fun driveConfirmRetryUrl(
+        url: String,
+        response: Response,
+        body: ResponseBody,
+        allowDriveRetry: Boolean,
+    ): String? {
+        val host = try {
+            URI(url).host.orEmpty()
+        } catch (_: Exception) {
+            ""
+        }
+        val isDrive = host == "drive.google.com" || host.endsWith(".drive.google.com")
+        val isHtml = response.header("Content-Type")?.contains("text/html", ignoreCase = true) == true
+        if (!isDrive || !isHtml) return null
+
+        // The interstitial is small; never read an unbounded HTML response.
+        val html = body.byteStream().use { input ->
+            readCappedBytes(input, 256 * 1024).toString(Charsets.UTF_8)
+        }
+        val token = driveConfirmToken(html, response.headers.values("Set-Cookie"))
+        if (!allowDriveRetry || token == null) {
+            throw IOException("Google Drive refused direct download — import the file instead")
+        }
+        val separator = if (URI(url).rawQuery == null) "?" else "&"
+        return url + separator + "confirm=" + URLEncoder.encode(token, "UTF-8")
     }
 
     private fun driveConfirmToken(html: String, cookies: List<String>): String? {

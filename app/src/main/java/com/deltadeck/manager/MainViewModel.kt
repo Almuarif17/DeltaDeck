@@ -50,6 +50,8 @@ data class AppUpdateState(
     val sourceBusy: Boolean = false,
     val pendingImport: ImportedPackageSelection? = null,
     val pendingApk: ApkImportInfo? = null,
+    /** Successful single-ZIP inspection, kept separate from the pipeline status. */
+    val importConfirmation: String? = null,
 ) {
     val busy: Boolean
         get() = checking || updatingPackage != null || sourceBusy
@@ -278,6 +280,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             checking = true,
             sourceBusy = false,
             status = Updater.TEXT_CHECKING_APPS,
+            importConfirmation = null,
         )
         appUpdateJob = viewModelScope.launch {
             try {
@@ -447,9 +450,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val selection = updater.inspectImportedPackage(uri)
                 loadedSelection = selection
                 importedManifest = selection.manifest
+                val confirmation = importStatus(selection)
                 appUpdateState = appUpdateState.copy(
                     pendingImport = selection,
-                    status = importStatus(selection),
+                    importConfirmation = if (selection.singleFilePackage) confirmation else null,
+                    status = confirmation,
                 )
             },
             onComplete = {
@@ -496,8 +501,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val current = selection.currentVersionName?.let {
             "$it (${selection.currentVersionCode})"
         } ?: "not installed"
-        return "Imported ${selection.manifest.packageName}: $current -> " +
-            "${selection.manifest.versionName} (${selection.manifest.versionCode})"
+        val target = "${selection.manifest.versionName} (${selection.manifest.versionCode})"
+        return if (selection.singleFilePackage) {
+            "Imported package OK: ${selection.manifest.packageName} $current -> $target"
+        } else {
+            "Imported ${selection.manifest.packageName}: $current -> $target"
+        }
     }
 
     /** Bare APK inspection is always followed by an explicit confirmation, never auto-install. */
@@ -591,6 +600,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         appUpdateState = appUpdateState.copy(
             updatingPackage = packageName,
             status = Updater.TEXT_CHECKING,
+            // Preserve only the confirmation belonging to the import being started.
+            importConfirmation = if (appUpdateState.pendingImport == null) {
+                null
+            } else {
+                appUpdateState.importConfirmation
+            },
         )
         appUpdateJob = viewModelScope.launch {
             try {
@@ -613,7 +628,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         if (appUpdateState.busy || updateState.busy) return
         sourceJob?.cancel()
-        appUpdateState = appUpdateState.copy(sourceBusy = true, status = status)
+        appUpdateState = appUpdateState.copy(
+            sourceBusy = true,
+            status = status,
+            importConfirmation = null,
+        )
         sourceJob = viewModelScope.launch {
             var completed = false
             try {
