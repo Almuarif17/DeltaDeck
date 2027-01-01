@@ -61,7 +61,7 @@ jobs:
           if-no-files-found: error
   publish:
     needs: build
-    uses: Almuarif17/delta-kit/.github/workflows/delta-publish.yml@v3
+    uses: Almuarif17/delta-kit/.github/workflows/delta-publish.yml@v4
     with:
       new_apk_path: app/build/outputs/apk/release/app-release.apk
       apk_artifact: new-apk
