@@ -3,7 +3,9 @@ package com.deltadeck.manager
 import android.content.Context
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.Dispatchers
@@ -89,10 +91,31 @@ class SettingsStore(context: Context) {
         dataStore.edit { it[SAVED_LINK_SOURCES] = array.toString() }
     }
 
+    /** Background checks are opt-in; the launch quick-check remains independent of this toggle. */
+    suspend fun autoCheckEnabled(): Boolean =
+        dataStore.data.first()[AUTO_CHECK_ENABLED] == true
+
+    suspend fun saveAutoCheckEnabled(enabled: Boolean) {
+        dataStore.edit { it[AUTO_CHECK_ENABLED] = enabled }
+    }
+
+    /** Zero means that no successful source check has been recorded yet. */
+    suspend fun lastCheckSuccessMs(): Long =
+        dataStore.data.first()[LAST_CHECK_SUCCESS_MS] ?: 0L
+
+    /** Called only after loadAppUpdatesWithSources has completed successfully. */
+    suspend fun recordCheckSuccess() {
+        withContext(Dispatchers.IO) {
+            dataStore.edit { it[LAST_CHECK_SUCCESS_MS] = System.currentTimeMillis() }
+        }
+    }
+
     private companion object {
         val CLIENT_ID = stringPreferencesKey("client_id")
         val ENCRYPTED_TOKEN = stringPreferencesKey("encrypted_token")
         val CUSTOM_INDEX_URL = stringPreferencesKey("custom_index_url")
         val SAVED_LINK_SOURCES = stringPreferencesKey("saved_link_sources")
+        val AUTO_CHECK_ENABLED = booleanPreferencesKey("auto_check_enabled")
+        val LAST_CHECK_SUCCESS_MS = longPreferencesKey("last_check_success_ms")
     }
 }

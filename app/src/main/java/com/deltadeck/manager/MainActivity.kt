@@ -1,9 +1,11 @@
 package com.deltadeck.manager
 
+import android.Manifest
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -22,6 +24,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.weight
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -37,6 +40,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
@@ -51,6 +55,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.lifecycleScope
+import androidx.work.Constraints
+import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.NetworkType
+import androidx.work.PeriodicWorkRequestBuilder
+import androidx.work.WorkManager
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.launch
 
 /** The repository secrets a signed Android release needs. */
 private val SIGNING_SECRETS = listOf(
@@ -71,14 +84,81 @@ class MainActivity : ComponentActivity() {
             MaterialTheme(
                 colorScheme = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme(),
             ) {
-                App(viewModel, openPage = ::openVerificationPage)
+                App(
+                    viewModel = viewModel,
+                    openPage = ::openVerificationPage,
+                    onAutoCheckChanged = ::changeAutoCheck,
+                    onAutoCheckPermissionDenied = ::autoCheckPermissionDenied,
+                )
             }
         }
+        handleOpenUpdatesIntent()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        viewModel.onStart()
+        syncAutoCheckWork()
     }
 
     override fun onResume() {
         super.onResume()
         viewModel.onResume()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleOpenUpdatesIntent()
+    }
+
+    private fun handleOpenUpdatesIntent() {
+        if (!intent.getBooleanExtra("open_updates", false)) return
+        intent.removeExtra("open_updates")
+        viewModel.openAppUpdates()
+    }
+
+    /** Re-assert the unique periodic work without creating an Application class. */
+    private fun syncAutoCheckWork() {
+        lifecycleScope.launch {
+            val enabled = try {
+                SettingsStore(this@MainActivity).autoCheckEnabled()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                false
+            }
+            if (enabled) enqueueAutoCheck() else cancelAutoCheck()
+        }
+    }
+
+    private fun changeAutoCheck(enabled: Boolean) {
+        if (enabled) enqueueAutoCheck() else cancelAutoCheck()
+        viewModel.setAutoCheckEnabled(enabled)
+    }
+
+    private fun autoCheckPermissionDenied() {
+        cancelAutoCheck()
+        viewModel.autoCheckPermissionDenied()
+    }
+
+    private fun enqueueAutoCheck() {
+        val request = PeriodicWorkRequestBuilder<UpdateCheckWorker>(24, TimeUnit.HOURS)
+            .setConstraints(
+                Constraints.Builder()
+                    .setRequiredNetworkType(NetworkType.CONNECTED)
+                    .build(),
+            )
+            .build()
+        WorkManager.getInstance(this).enqueueUniquePeriodicWork(
+            "delta-auto-check",
+            ExistingPeriodicWorkPolicy.KEEP,
+            request,
+        )
+    }
+
+    private fun cancelAutoCheck() {
+        WorkManager.getInstance(this).cancelUniqueWork("delta-auto-check")
     }
 
     private fun openVerificationPage(uri: String) {
@@ -91,12 +171,17 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-private fun App(viewModel: MainViewModel, openPage: (String) -> Unit) {
+private fun App(
+    viewModel: MainViewModel,
+    openPage: (String) -> Unit,
+    onAutoCheckChanged: (Boolean) -> Unit,
+    onAutoCheckPermissionDenied: () -> Unit,
+) {
     val ui = viewModel.ui
     // Kept outside the branches below, so Back returns to the same place in each screen.
     val scrollState = rememberScrollState()
     val repoScrollState = rememberScrollState()
-    if (ui.openRun != null) {
+    if (!ui.showAppUpdates && ui.openRun != null) {
         RunDetailScreen(
             state = ui.runDetail,
             onBack = viewModel::closeRun,
@@ -104,7 +189,7 @@ private fun App(viewModel: MainViewModel, openPage: (String) -> Unit) {
         )
         return
     }
-    if (ui.openRepo != null) {
+    if (!ui.showAppUpdates && ui.openRepo != null) {
         DetailScreen(
             repo = ui.openRepo,
             detail = ui.detail,
@@ -144,6 +229,11 @@ private fun App(viewModel: MainViewModel, openPage: (String) -> Unit) {
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text(text = "DeltaDeck", style = MaterialTheme.typography.headlineMedium)
+            if (ui.showAppUpdates) {
+                TextButton(onClick = viewModel::closeAppUpdates) {
+                    Text(text = "Back")
+                }
+            }
             SelfUpdateSection(
                 state = viewModel.updateState,
                 onCheck = viewModel::checkForUpdates,
@@ -151,17 +241,8 @@ private fun App(viewModel: MainViewModel, openPage: (String) -> Unit) {
                 onDismissSignerBlock = viewModel::dismissSignerBlock,
                 onSignerBlockError = viewModel::showSignerBlockError,
             )
-            when (ui.screen) {
-                Screen.LOADING -> Text(text = "Loading...")
-                Screen.SETUP -> SetupScreen(ui.clientId, onSave = viewModel::saveClientId)
-                Screen.LOGIN -> LoginScreen(
-                    ui = ui,
-                    onStart = viewModel::startLogin,
-                    onCancel = viewModel::cancelLogin,
-                    onChangeClientId = viewModel::changeClientId,
-                    openPage = openPage,
-                )
-                Screen.LOGGED_IN -> LoggedInScreen(
+            when {
+                ui.showAppUpdates || ui.screen == Screen.LOGGED_IN -> LoggedInScreen(
                     account = ui.account,
                     onOpenRepo = viewModel::openRepo,
                     onRefresh = viewModel::refreshAccount,
@@ -185,6 +266,17 @@ private fun App(viewModel: MainViewModel, openPage: (String) -> Unit) {
                     onImportApk = viewModel::importApk,
                     onConfirmApkImport = viewModel::confirmApkImport,
                     onCancelApkImport = viewModel::cancelApkImport,
+                    onAutoCheckChanged = onAutoCheckChanged,
+                    onAutoCheckPermissionDenied = onAutoCheckPermissionDenied,
+                )
+                ui.screen == Screen.LOADING -> Text(text = "Loading...")
+                ui.screen == Screen.SETUP -> SetupScreen(ui.clientId, onSave = viewModel::saveClientId)
+                ui.screen == Screen.LOGIN -> LoginScreen(
+                    ui = ui,
+                    onStart = viewModel::startLogin,
+                    onCancel = viewModel::cancelLogin,
+                    onChangeClientId = viewModel::changeClientId,
+                    openPage = openPage,
                 )
             }
             ui.error?.let { Text(text = it, color = MaterialTheme.colorScheme.error) }
@@ -293,6 +385,8 @@ private fun LoggedInScreen(
     onImportApk: (Uri) -> Unit,
     onConfirmApkImport: () -> Unit,
     onCancelApkImport: () -> Unit,
+    onAutoCheckChanged: (Boolean) -> Unit,
+    onAutoCheckPermissionDenied: () -> Unit,
 ) {
     // This is below SelfUpdateSection in App, including its status line.
     AppUpdatesSection(
@@ -315,6 +409,8 @@ private fun LoggedInScreen(
         onImportApk = onImportApk,
         onConfirmApkImport = onConfirmApkImport,
         onCancelApkImport = onCancelApkImport,
+        onAutoCheckChanged = onAutoCheckChanged,
+        onAutoCheckPermissionDenied = onAutoCheckPermissionDenied,
     )
     // Something is shown here in every state, so the buttons don't jump during a refresh.
     when (account) {
@@ -356,6 +452,8 @@ private fun AppUpdatesSection(
     onImportApk: (Uri) -> Unit,
     onConfirmApkImport: () -> Unit,
     onCancelApkImport: () -> Unit,
+    onAutoCheckChanged: (Boolean) -> Unit,
+    onAutoCheckPermissionDenied: () -> Unit,
 ) {
     val packageLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) onImportPackage(uri)
@@ -368,6 +466,30 @@ private fun AppUpdatesSection(
     }
     val apkLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) onImportApk(uri)
+    }
+    val context = LocalContext.current
+    var pendingAutoCheckPermission by rememberSaveable { mutableStateOf(false) }
+    var pendingRemovalUrl by rememberSaveable { mutableStateOf<String?>(null) }
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (pendingAutoCheckPermission) {
+            pendingAutoCheckPermission = false
+            if (granted) onAutoCheckChanged(true) else onAutoCheckPermissionDenied()
+        }
+    }
+    val onAutoCheckToggle: (Boolean) -> Unit = { checked ->
+        if (checked && Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS,
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            pendingAutoCheckPermission = true
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            onAutoCheckChanged(checked)
+        }
     }
     val enabled = !state.busy && !selfUpdateBusy
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -391,6 +513,30 @@ private fun AppUpdatesSection(
                 Text(text = confirmation, style = MaterialTheme.typography.bodyMedium)
             }
         }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "Auto-check in background (about once a day)",
+                style = MaterialTheme.typography.bodyMedium,
+                modifier = Modifier.weight(1f),
+            )
+            Switch(
+                checked = state.autoCheckEnabled,
+                onCheckedChange = onAutoCheckToggle,
+                enabled = enabled && !pendingAutoCheckPermission,
+            )
+        }
+        Text(
+            text = "Checks only — patches download only when you tap Update.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        Text(
+            text = "Android may defer background checks under battery saver.",
+            style = MaterialTheme.typography.bodySmall,
+        )
         state.signerBlockPackage?.let { packageName ->
             SignerBlockWarning(
                 packageName = packageName,
@@ -424,13 +570,59 @@ private fun AppUpdatesSection(
             Text(text = "None saved yet.", style = MaterialTheme.typography.bodyMedium)
         }
         state.savedSources.forEach { source ->
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(text = source.label, style = MaterialTheme.typography.bodyMedium)
-                Text(text = savedSourceTail(source.url), style = MaterialTheme.typography.bodySmall)
-                TextButton(onClick = { onRemoveSavedSource(source) }, enabled = enabled) {
-                    Text(text = "Remove")
+            val matchingRows = state.rows.filter { row ->
+                state.savedSourcePackages[row.entry.packageName] == source.url
+            }
+            if (matchingRows.isEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = source.label.ifBlank { source.url },
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    Text(text = savedSourceTail(source.url), style = MaterialTheme.typography.bodySmall)
+                }
+            } else {
+                matchingRows.forEach { row ->
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = row.entry.displayName.ifBlank { row.entry.packageName },
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                        Text(text = savedSourceTail(source.url), style = MaterialTheme.typography.bodySmall)
+                        Button(onClick = { onUpdate(row) }, enabled = enabled) {
+                            Text(text = "Update")
+                        }
+                    }
                 }
             }
+            TextButton(
+                onClick = { pendingRemovalUrl = source.url },
+                enabled = enabled,
+            ) {
+                Text(text = "Remove")
+            }
+        }
+        state.savedSources.firstOrNull { it.url == pendingRemovalUrl }?.let { source ->
+            AlertDialog(
+                onDismissRequest = { pendingRemovalUrl = null },
+                title = { Text(text = "Remove saved link?") },
+                text = { Text(text = "Are you sure you want to remove this saved link?") },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            onRemoveSavedSource(source)
+                            pendingRemovalUrl = null
+                        },
+                    ) {
+                        Text(text = "Remove")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { pendingRemovalUrl = null }) {
+                        Text(text = "Cancel")
+                    }
+                },
+            )
         }
 
         OutlinedTextField(

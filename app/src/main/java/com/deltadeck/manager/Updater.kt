@@ -176,6 +176,8 @@ class Updater(
             }
         }
         val rows = entries.values.mapNotNull { rowForEntry(it) }
+        // Every successful manual, launch, and worker check shares this one timestamp write.
+        SettingsStore(context).recordCheckSuccess()
         AppUpdateLoadResult(rows = rows, savedSourcePackages = savedPackages)
     }
 
