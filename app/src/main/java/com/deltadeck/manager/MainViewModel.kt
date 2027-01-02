@@ -37,6 +37,23 @@ data class SelfUpdateState(
     val signerBlockPackage: String? = null,
 )
 
+data class RepoCheckState(
+    val input: String = "",
+    val result: RepoCheckResult? = null,
+    val status: String? = null,
+)
+
+/** The existing entry point to reuse after the user confirms a preview. */
+sealed interface PreviewSource {
+    data class Row(val row: AppUpdateRow) : PreviewSource
+    data class Link(val input: String) : PreviewSource
+}
+
+data class PendingPreview(
+    val plan: UpdatePreviewPlan,
+    val source: PreviewSource,
+)
+
 data class AppUpdateState(
     val rows: List<AppUpdateRow> = emptyList(),
     val status: String? = null,
@@ -54,9 +71,11 @@ data class AppUpdateState(
     /** Successful single-ZIP inspection, kept separate from the pipeline status. */
     val importConfirmation: String? = null,
     val autoCheckEnabled: Boolean = false,
+    val repoCheck: RepoCheckState = RepoCheckState(),
+    val pendingPreview: PendingPreview? = null,
 ) {
     val busy: Boolean
-        get() = checking || updatingPackage != null || sourceBusy
+        get() = checking || updatingPackage != null || sourceBusy || pendingPreview != null
 }
 
 data class UiState(
@@ -383,8 +402,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /** Starts exactly one target update. The engine performs the permission check first. */
+    /** Prepares a preview first; the existing update entry runs only after confirmation. */
     fun updateApp(row: AppUpdateRow) {
+        if (appUpdateState.busy || updateState.busy) return
+        clearSignerBlocks()
+        startSourceOperation("Preparing update preview...") {
+            val plan = updater.previewApp(row)
+            appUpdateState = appUpdateState.copy(
+                pendingPreview = PendingPreview(plan, PreviewSource.Row(row)),
+                status = null,
+            )
+        }
+    }
+
+    /** Starts exactly one confirmed target update. The engine performs the permission check first. */
+    private fun startRowUpdate(row: AppUpdateRow) {
         if (appUpdateState.busy || updateState.busy) return
         clearSignerBlocks()
         refreshAppUpdatesOnResume = false
@@ -416,6 +448,96 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun updateLinkInput(value: String) {
         if (!appUpdateState.busy) appUpdateState = appUpdateState.copy(linkInput = value)
+    }
+
+    fun updateRepoInput(value: String) {
+        if (appUpdateState.busy) return
+        appUpdateState = appUpdateState.copy(
+            status = null,
+            repoCheck = appUpdateState.repoCheck.copy(
+                input = value,
+                result = null,
+                status = null,
+            ),
+        )
+    }
+
+    /** Checks only the resolved manifest/index and its local PackageManager preview metadata. */
+    fun checkRepoLink() {
+        if (appUpdateState.busy || updateState.busy) return
+        val input = appUpdateState.repoCheck.input
+        if (Updater.normalizeManifestUrl(input) == null) {
+            appUpdateState = appUpdateState.copy(
+                repoCheck = appUpdateState.repoCheck.copy(
+                    status = "Enter a valid HTTPS repository or release link.",
+                ),
+            )
+            return
+        }
+        appUpdateState = appUpdateState.copy(
+            repoCheck = appUpdateState.repoCheck.copy(result = null, status = null),
+            pendingPreview = null,
+        )
+        startSourceOperation(
+            status = "Checking repository...",
+            onError = {
+                appUpdateState = appUpdateState.copy(
+                    repoCheck = appUpdateState.repoCheck.copy(
+                        status = Updater.TEXT_GENERIC_ERROR,
+                    ),
+                )
+                Updater.TEXT_GENERIC_ERROR
+            },
+        ) {
+            val result = updater.checkRepoLink(input)
+            appUpdateState = appUpdateState.copy(
+                repoCheck = appUpdateState.repoCheck.copy(result = result, status = null),
+                status = null,
+                pendingPreview = null,
+            )
+        }
+    }
+
+    /** Saves exactly the normalized URL returned by the repository resolver. */
+    fun saveCheckedRepo() {
+        if (appUpdateState.busy || updateState.busy) return
+        val result = appUpdateState.repoCheck.result ?: return
+        val source = SavedLinkSource(result.resolution.url, result.resolution.label)
+        startSourceOperation("Saving link...") {
+            val sources = appUpdateState.savedSources.filterNot { it.url == source.url } + source
+            settings.saveSavedLinkSources(sources)
+            appUpdateState = appUpdateState.copy(
+                savedSources = sources,
+                repoCheck = appUpdateState.repoCheck.copy(status = "Saved normalized URL"),
+                status = "Saved link: ${source.label}",
+            )
+        }
+    }
+
+    /** Opens the preview for a manifest result; indexes keep the save/check hint instead. */
+    fun updateCheckedRepo() {
+        if (appUpdateState.busy || updateState.busy) return
+        val result = appUpdateState.repoCheck.result ?: return
+        if (result.resolution.manifest == null) {
+            val hint = "Save, then Check app updates"
+            appUpdateState = appUpdateState.copy(
+                status = hint,
+                repoCheck = appUpdateState.repoCheck.copy(status = hint),
+            )
+            return
+        }
+        val plan = result.previewPlan ?: run {
+            appUpdateState = appUpdateState.copy(status = Updater.TEXT_GENERIC_ERROR)
+            return
+        }
+        clearSignerBlocks()
+        appUpdateState = appUpdateState.copy(
+            pendingPreview = PendingPreview(
+                plan = plan,
+                source = PreviewSource.Link(result.resolution.url),
+            ),
+            status = null,
+        )
     }
 
     fun updateCustomIndexInput(value: String) {
@@ -495,6 +617,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /** Resolves a link for preview; confirmation reuses the existing link update entry. */
     fun updateFromLink() {
         if (appUpdateState.busy || updateState.busy) return
         val input = appUpdateState.linkInput
@@ -502,6 +625,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             appUpdateState = appUpdateState.copy(status = Updater.TEXT_GENERIC_ERROR)
             return
         }
+        startSourceOperation("Preparing update preview...") {
+            val resolution = updater.resolveLink(input)
+            val manifest = resolution.manifest
+            if (manifest == null) {
+                appUpdateState = appUpdateState.copy(
+                    status = "Save, then Check app updates",
+                    pendingPreview = null,
+                )
+            } else {
+                val plan = updater.previewResolvedLink(resolution)
+                if (plan != null) {
+                    appUpdateState = appUpdateState.copy(
+                        pendingPreview = PendingPreview(
+                            plan = plan,
+                            source = PreviewSource.Link(input),
+                        ),
+                        status = null,
+                    )
+                }
+            }
+        }
+    }
+
+    private fun startLinkUpdate(input: String) {
+        if (appUpdateState.busy || updateState.busy) return
         startAppUpdate("link") {
             updater.updateFromLink(
                 input = input,
@@ -637,6 +785,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         appUpdateState.pendingApk?.file?.delete()
         clearSignerBlocks()
         appUpdateState = appUpdateState.copy(pendingApk = null, status = null)
+    }
+
+    /** Confirmation is the only path from a preview to an existing update entry. */
+    fun confirmPreview() {
+        val pending = appUpdateState.pendingPreview ?: return
+        if (!pending.plan.canConfirm) {
+            appUpdateState = appUpdateState.copy(status = pending.plan.signerLine)
+            return
+        }
+        // pendingPreview itself makes [AppUpdateState.busy] true; check the other operations.
+        if (updateState.busy || appUpdateState.checking ||
+            appUpdateState.updatingPackage != null || appUpdateState.sourceBusy
+        ) {
+            return
+        }
+        val source = pending.source
+        appUpdateState = appUpdateState.copy(pendingPreview = null)
+        when (source) {
+            is PreviewSource.Row -> startRowUpdate(source.row)
+            is PreviewSource.Link -> startLinkUpdate(source.input)
+        }
+    }
+
+    /** Cancelling a preview never starts a manifest fetch or a download. */
+    fun cancelPreview() {
+        if (appUpdateState.updatingPackage != null) return
+        appUpdateState = appUpdateState.copy(pendingPreview = null, status = null)
     }
 
     /** Public own-repo updates use the already resolved public asset; private assets use Import. */

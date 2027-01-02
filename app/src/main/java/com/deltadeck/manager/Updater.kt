@@ -32,7 +32,121 @@ data class LinkResolution(
     val manifest: UpdateManifest?,
     val indexEntries: List<AppUpdateEntry>?,
     val label: String,
+    /** Optional browser link from the manifest; parsed without changing the manifest parser. */
+    val releaseNotesUrl: String? = null,
 )
+
+/** The update method selected from the installed version and manifest patch coverage. */
+enum class UpdatePreviewMethod { PATCH, FULL, FRESH_INSTALL }
+
+enum class UpdatePreviewSigner { VERIFIED_INSTALLED, VERIFIED_STAMP, BLOCKED }
+
+/** A read-only preview of an update. Computing it never downloads a patch or APK. */
+data class UpdatePreviewPlan(
+    val appName: String,
+    val packageName: String,
+    val installedVersionName: String?,
+    val installedVersionCode: Long?,
+    val targetVersionName: String,
+    val targetVersionCode: Long,
+    val method: UpdatePreviewMethod,
+    val patchSizeBytes: Long?,
+    val fullSizeBytes: Long,
+    val signer: UpdatePreviewSigner,
+    val signerLine: String,
+    val canConfirm: Boolean,
+    val isLatest: Boolean,
+    val releaseNotesUrl: String?,
+)
+
+/** Manifest/index metadata and, for a manifest, its read-only update plan. */
+data class RepoCheckResult(
+    val resolution: LinkResolution,
+    val displayName: String,
+    val pinnedTag: String?,
+    val previewPlan: UpdatePreviewPlan?,
+    val coverageNote: String?,
+) {
+    val pinLabel: String
+        get() = pinnedTag?.let { "Pinned to $it" } ?: "Tracks latest release"
+}
+
+/**
+ * Pure update-plan computation shared by repository, row, and link previews.
+ * `expectedSignerSha256` is an optional index/self signer override; a blank override is
+ * deliberately not replaced, because the existing row entry point treats it as a block.
+ */
+fun computeUpdatePreviewPlan(
+    manifest: UpdateManifest,
+    appName: String,
+    installedVersionName: String?,
+    installedVersionCode: Long?,
+    installedSignerSha256: String?,
+    releaseNotesUrl: String? = null,
+    expectedSignerSha256: String? = null,
+    publisherStamp: Boolean = false,
+): UpdatePreviewPlan {
+    val manifestSigner = manifest.signerCertSha256?.takeIf { it.isNotBlank() }
+    val expectedSigner = expectedSignerSha256 ?: manifestSigner ?: installedSignerSha256
+    val installed = installedVersionCode != null
+    val installedMatchesExpected = installed &&
+        installedSignerSha256 != null &&
+        expectedSigner != null && expectedSigner.isNotBlank() &&
+        installedSignerSha256.equals(expectedSigner, ignoreCase = true)
+    val manifestMatchesInstalled = !installed || manifestSigner == null ||
+        (installedSignerSha256 != null &&
+            installedSignerSha256.equals(manifestSigner, ignoreCase = true))
+    val blocked = if (!installed) {
+        expectedSigner == null || expectedSigner.isBlank()
+    } else {
+        !installedMatchesExpected || !manifestMatchesInstalled
+    }
+    val isLatest = installedVersionCode != null && installedVersionCode >= manifest.versionCode
+    val patch = if (installedVersionCode != null && !isLatest) {
+        manifest.patches.firstOrNull {
+            it.format == "bsdiff" && it.fromVersionCode == installedVersionCode
+        }
+    } else {
+        null
+    }
+    val method = when {
+        !installed -> UpdatePreviewMethod.FRESH_INSTALL
+        patch != null -> UpdatePreviewMethod.PATCH
+        else -> UpdatePreviewMethod.FULL
+    }
+    val verifiedAgainstStamp = publisherStamp ||
+        (manifestSigner != null && expectedSigner != null &&
+            expectedSigner.equals(manifestSigner, ignoreCase = true))
+    val signer = when {
+        blocked -> UpdatePreviewSigner.BLOCKED
+        verifiedAgainstStamp -> UpdatePreviewSigner.VERIFIED_STAMP
+        else -> UpdatePreviewSigner.VERIFIED_INSTALLED
+    }
+    val signerLine = when (signer) {
+        UpdatePreviewSigner.VERIFIED_INSTALLED ->
+            "Signer verified against the installed app."
+        UpdatePreviewSigner.VERIFIED_STAMP ->
+            "Signer verified against the publisher stamp."
+        UpdatePreviewSigner.BLOCKED ->
+            "Signer blocked - no update can be confirmed."
+    }
+    return UpdatePreviewPlan(
+        appName = appName.ifBlank { manifest.packageName },
+        packageName = manifest.packageName,
+        installedVersionName = installedVersionName,
+        installedVersionCode = installedVersionCode,
+        targetVersionName = manifest.versionName,
+        targetVersionCode = manifest.versionCode,
+        method = method,
+        patchSizeBytes = patch?.size,
+        fullSizeBytes = manifest.fullApk.size,
+        signer = signer,
+        signerLine = signerLine,
+        canConfirm = !blocked && !isLatest,
+        isLatest = isLatest,
+        releaseNotesUrl = releaseNotesUrl,
+    )
+}
 
 /** Rows plus the packages whose rows came from a user-saved source. */
 data class AppUpdateLoadResult(
@@ -200,8 +314,104 @@ class Updater(
             val label = root.optString("displayName").ifBlank {
                 root.optString("name").ifBlank { manifest.packageName }
             }
-            LinkResolution(url, manifest, null, label)
+            LinkResolution(
+                url = url,
+                manifest = manifest,
+                indexEntries = null,
+                label = label,
+                releaseNotesUrl = releaseNotesUrl(root),
+            )
         }
+    }
+
+    /**
+     * Resolves a repository/release/index input and computes metadata without downloading a
+     * patch or APK. The only network response read here is the manifest or index JSON.
+     */
+    suspend fun checkRepoLink(input: String): RepoCheckResult {
+        val normalized = normalizeManifestUrl(input) ?: throw IOException("Link must be HTTPS")
+        val resolution = resolveLink(normalized)
+        val manifest = resolution.manifest
+        val preview = if (manifest != null) previewResolvedLink(resolution) else null
+        return RepoCheckResult(
+            resolution = resolution,
+            displayName = resolution.label.ifBlank {
+                manifest?.packageName
+                    ?: resolution.indexEntries?.firstOrNull()?.packageName
+                    ?: normalized
+            },
+            pinnedTag = pinnedTag(input, resolution.url),
+            previewPlan = preview,
+            coverageNote = manifest?.let { patchCoverageNote(it) },
+        )
+    }
+
+    /** Computes a preview from an already fetched resolution; this performs no network I/O. */
+    suspend fun previewResolvedLink(resolution: LinkResolution): UpdatePreviewPlan? {
+        val manifest = resolution.manifest ?: return null
+        return previewManifest(
+            manifest = manifest,
+            appName = resolution.label,
+            expectedSignerSha256 = null,
+            publisherStamp = !manifest.signerCertSha256.isNullOrBlank(),
+            releaseNotesUrl = resolution.releaseNotesUrl,
+        )
+    }
+
+    /** Fetches only the row's manifest and returns its read-only update preview. */
+    suspend fun previewApp(row: AppUpdateRow): UpdatePreviewPlan {
+        val entry = row.entry
+        val json = withContext(Dispatchers.IO) { httpGetText(entry.updateJsonUrl) }
+        val manifest = UpdateManifestParser.parse(json, entry.packageName)
+        validateManifest(manifest)
+        if (manifest.versionCode != entry.latestVersionCode) {
+            throw IOException("manifest version mismatch")
+        }
+        return previewManifest(
+            manifest = manifest,
+            appName = entry.displayName,
+            expectedSignerSha256 = entry.signerCertSha256,
+            publisherStamp = entry.signerCertSha256.isNotBlank() ||
+                !manifest.signerCertSha256.isNullOrBlank(),
+            releaseNotesUrl = releaseNotesUrl(JSONObject(json)),
+        )
+    }
+
+    /** Reads PackageManager/signer metadata only; no patch, full APK, or installer is touched. */
+    private suspend fun previewManifest(
+        manifest: UpdateManifest,
+        appName: String,
+        expectedSignerSha256: String?,
+        publisherStamp: Boolean,
+        releaseNotesUrl: String?,
+    ): UpdatePreviewPlan = withContext(Dispatchers.IO) {
+        val installedInfo = try {
+            context.packageManager.getPackageInfo(manifest.packageName, signingFlags())
+        } catch (_: PackageManager.NameNotFoundException) {
+            null
+        }
+        val installedSigner = if (installedInfo != null) {
+            runCatching {
+                SignerCheck.installedSignerSha256(context, manifest.packageName)
+            }.getOrNull()
+        } else {
+            null
+        }
+        val expectedSigner = if (manifest.packageName == context.packageName) {
+            EXPECTED_SELF_SIGNER_SHA256
+        } else {
+            expectedSignerSha256
+        }
+        computeUpdatePreviewPlan(
+            manifest = manifest,
+            appName = appName,
+            installedVersionName = installedInfo?.versionName,
+            installedVersionCode = installedInfo?.let { versionCode(it) },
+            installedSignerSha256 = installedSigner,
+            releaseNotesUrl = releaseNotesUrl,
+            expectedSignerSha256 = expectedSigner,
+            publisherStamp = publisherStamp,
+        )
     }
 
     /** Reads a public manifest for the own-repository update button. */
@@ -275,6 +485,40 @@ class Updater(
 
     private fun fallbackLabel(url: String): String =
         url.substringAfterLast('/').ifBlank { url }
+
+    /** Optional release-notes metadata is browser-only and must remain HTTPS. */
+    private fun releaseNotesUrl(root: JSONObject): String? {
+        val value = root.optString("releaseNotesUrl").trim()
+        if (value.isEmpty()) return null
+        return value.takeIf { candidate ->
+            runCatching { requireHttps(candidate) }.isSuccess
+        }
+    }
+
+    /** Describes patch coverage for the three source codes immediately before the target. */
+    private fun patchCoverageNote(manifest: UpdateManifest): String {
+        val sourceCodes = (1L..3L)
+            .map { manifest.versionCode - it }
+            .filter { it > 0L }
+        if (sourceCodes.isEmpty()) return "No earlier source version codes to cover."
+        val covered = sourceCodes.count { code ->
+            manifest.patches.any { it.format == "bsdiff" && it.fromVersionCode == code }
+        }
+        return "Patch coverage for the last 3 source codes " +
+            "(${sourceCodes.joinToString()}): $covered/${sourceCodes.size}."
+    }
+
+    /** The normalized URL preserves a tag pin; latest URLs do not match this expression. */
+    private fun pinnedTag(input: String, normalizedUrl: String): String? {
+        val inputPath = runCatching { URI(input.trim()).rawPath.orEmpty() }.getOrDefault("")
+        val tagPage = Regex("^/([^/]+)/([^/]+)/releases/tag/([^/]+)/?$").find(inputPath)
+        if (tagPage != null) return tagPage.groupValues[3]
+        val normalizedPath = runCatching {
+            URI(normalizedUrl).rawPath.orEmpty()
+        }.getOrDefault("")
+        return Regex("/releases/download/([^/]+)/update.json/?$")
+            .find(normalizedPath)?.groupValues?.get(1)
+    }
 
     private fun rowForEntry(entry: AppUpdateEntry): AppUpdateRow? {
         if (entry.packageName == context.packageName) return null
