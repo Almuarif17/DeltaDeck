@@ -29,6 +29,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.Checkbox
@@ -61,6 +62,7 @@ import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.NetworkType
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.launch
 
@@ -254,6 +256,13 @@ private fun App(
                     onSignerBlockError = viewModel::showSignerBlockError,
                     onLinkInputChange = viewModel::updateLinkInput,
                     onUpdateFromLink = viewModel::updateFromLink,
+                    onCheckRepository = viewModel::checkRepoLink,
+                    onRepoInputChange = viewModel::updateRepoInput,
+                    onSaveCheckedRepo = viewModel::saveCheckedRepo,
+                    onUpdateCheckedRepo = viewModel::updateCheckedRepo,
+                    onConfirmPreview = viewModel::confirmPreview,
+                    onCancelPreview = viewModel::cancelPreview,
+                    onOpenReleaseNotes = openPage,
                     onAddLink = viewModel::addLink,
                     onRemoveSavedSource = viewModel::removeSavedSource,
                     onCustomIndexInputChange = viewModel::updateCustomIndexInput,
@@ -373,6 +382,13 @@ private fun LoggedInScreen(
     onSignerBlockError: (String) -> Unit,
     onLinkInputChange: (String) -> Unit,
     onUpdateFromLink: () -> Unit,
+    onCheckRepository: () -> Unit,
+    onRepoInputChange: (String) -> Unit,
+    onSaveCheckedRepo: () -> Unit,
+    onUpdateCheckedRepo: () -> Unit,
+    onConfirmPreview: () -> Unit,
+    onCancelPreview: () -> Unit,
+    onOpenReleaseNotes: (String) -> Unit,
     onAddLink: () -> Unit,
     onRemoveSavedSource: (SavedLinkSource) -> Unit,
     onCustomIndexInputChange: (String) -> Unit,
@@ -397,6 +413,13 @@ private fun LoggedInScreen(
         onSignerBlockError = onSignerBlockError,
         onLinkInputChange = onLinkInputChange,
         onUpdateFromLink = onUpdateFromLink,
+        onCheckRepository = onCheckRepository,
+        onRepoInputChange = onRepoInputChange,
+        onSaveCheckedRepo = onSaveCheckedRepo,
+        onUpdateCheckedRepo = onUpdateCheckedRepo,
+        onConfirmPreview = onConfirmPreview,
+        onCancelPreview = onCancelPreview,
+        onOpenReleaseNotes = onOpenReleaseNotes,
         onAddLink = onAddLink,
         onRemoveSavedSource = onRemoveSavedSource,
         onCustomIndexInputChange = onCustomIndexInputChange,
@@ -440,6 +463,13 @@ private fun AppUpdatesSection(
     onSignerBlockError: (String) -> Unit,
     onLinkInputChange: (String) -> Unit,
     onUpdateFromLink: () -> Unit,
+    onCheckRepository: () -> Unit,
+    onRepoInputChange: (String) -> Unit,
+    onSaveCheckedRepo: () -> Unit,
+    onUpdateCheckedRepo: () -> Unit,
+    onConfirmPreview: () -> Unit,
+    onCancelPreview: () -> Unit,
+    onOpenReleaseNotes: (String) -> Unit,
     onAddLink: () -> Unit,
     onRemoveSavedSource: (SavedLinkSource) -> Unit,
     onCustomIndexInputChange: (String) -> Unit,
@@ -542,6 +572,37 @@ private fun AppUpdatesSection(
                 onDismiss = onDismissSignerBlock,
                 onError = onSignerBlockError,
             )
+        }
+
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier.padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(text = "Add & check repository", style = MaterialTheme.typography.titleSmall)
+                OutlinedTextField(
+                    value = state.repoCheck.input,
+                    onValueChange = onRepoInputChange,
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text(text = "Repository or release link") },
+                    enabled = enabled,
+                    singleLine = true,
+                )
+                Button(onClick = onCheckRepository, enabled = enabled) {
+                    Text(text = "Check repository")
+                }
+                state.repoCheck.status?.let { status ->
+                    Text(text = status, style = MaterialTheme.typography.bodySmall)
+                }
+                state.repoCheck.result?.let { result ->
+                    RepoCheckResultCard(
+                        result = result,
+                        enabled = enabled,
+                        onSave = onSaveCheckedRepo,
+                        onUpdate = onUpdateCheckedRepo,
+                    )
+                }
+            }
         }
 
         OutlinedTextField(
@@ -721,8 +782,148 @@ private fun AppUpdatesSection(
                 }
             }
         }
+
+        state.pendingPreview?.let { pending ->
+            val plan = pending.plan
+            val installed = plan.installedVersionCode?.let { code ->
+                "${plan.installedVersionName ?: "?"} ($code)"
+            } ?: "not installed"
+            AlertDialog(
+                onDismissRequest = onCancelPreview,
+                title = { Text(text = "Update preview") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(text = plan.appName, style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            text = "Installed $installed → Target " +
+                                "${plan.targetVersionName} (${plan.targetVersionCode})",
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                        if (plan.isLatest) {
+                            Text(text = "Already on the latest version.")
+                        } else {
+                            Text(text = previewMethodLabel(plan))
+                        }
+                        Text(
+                            text = plan.signerLine,
+                            color = if (plan.signer == UpdatePreviewSigner.BLOCKED) {
+                                MaterialTheme.colorScheme.error
+                            } else {
+                                MaterialTheme.colorScheme.onSurface
+                            },
+                        )
+                        plan.releaseNotesUrl?.let { url ->
+                            TextButton(onClick = { onOpenReleaseNotes(url) }) {
+                                Text(text = "Release notes")
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    if (plan.canConfirm) {
+                        Button(onClick = onConfirmPreview, enabled = !selfUpdateBusy) {
+                            Text(text = "Update")
+                        }
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = onCancelPreview) {
+                        Text(text = "Not now")
+                    }
+                },
+            )
+        }
     }
 }
+
+@Composable
+private fun RepoCheckResultCard(
+    result: RepoCheckResult,
+    enabled: Boolean,
+    onSave: () -> Unit,
+    onUpdate: () -> Unit,
+) {
+    val resolution = result.resolution
+    val manifest = resolution.manifest
+    val entries = resolution.indexEntries
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        AssistChip(
+            onClick = {},
+            enabled = false,
+            label = { Text(text = result.pinLabel) },
+        )
+        Text(text = result.displayName, style = MaterialTheme.typography.titleSmall)
+        Text(text = "Normalized: ${resolution.url}", style = MaterialTheme.typography.bodySmall)
+        if (manifest != null) {
+            Text(text = "Package: ${manifest.packageName}", style = MaterialTheme.typography.bodySmall)
+            Text(
+                text = "Version: ${manifest.versionName} (${manifest.versionCode})",
+                style = MaterialTheme.typography.bodyMedium,
+            )
+            val stamp = manifest.signerCertSha256?.trim()?.takeIf { it.isNotEmpty() }
+            if (stamp != null) {
+                Text(text = "Signer stamp ✓ ${stamp.take(12)}", style = MaterialTheme.typography.bodySmall)
+            } else {
+                Text(
+                    text = "Not stamped - fresh installs can't be verified; updates still verify against the installed app",
+                    color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+            Text(text = "Full APK: ${formatMegabytes(manifest.fullApk.size)}", style = MaterialTheme.typography.bodySmall)
+            if (manifest.patches.isEmpty()) {
+                Text(text = "No patches listed.", style = MaterialTheme.typography.bodySmall)
+            }
+            manifest.patches.forEach { patch ->
+                Text(
+                    text = "From version ${patch.fromVersionCode}: ${formatMegabytes(patch.size)}",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+            result.coverageNote?.let { note ->
+                Text(text = note, style = MaterialTheme.typography.bodySmall)
+            }
+        } else if (entries != null) {
+            Text(text = "Index with ${entries.size} apps", style = MaterialTheme.typography.titleSmall)
+            entries.forEach { entry ->
+                Text(
+                    text = entry.displayName.ifBlank { entry.packageName },
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = onSave, enabled = enabled) {
+                Text(text = "Save link")
+            }
+            if (manifest != null) {
+                Button(onClick = onUpdate, enabled = enabled) {
+                    Text(text = "Update now")
+                }
+            }
+        }
+        if (entries != null) {
+            Text(text = "Save, then Check app updates", style = MaterialTheme.typography.bodySmall)
+        }
+    }
+}
+
+private fun previewMethodLabel(plan: UpdatePreviewPlan): String = when (plan.method) {
+    UpdatePreviewMethod.PATCH ->
+        "Patch (${plan.patchSizeBytes?.let { humanSize(it) } ?: "size unavailable"})"
+    UpdatePreviewMethod.FULL -> "Full (${humanSize(plan.fullSizeBytes)})"
+    UpdatePreviewMethod.FRESH_INSTALL ->
+        "Fresh install (full ${humanSize(plan.fullSizeBytes)})"
+}
+
+private fun formatMegabytes(bytes: Long): String = String.format(
+    Locale.US,
+    "%.1f MB",
+    bytes.toDouble() / (1024.0 * 1024.0),
+)
 
 private fun savedSourceTail(url: String): String = url.substringAfterLast('/').ifBlank { url }
 
